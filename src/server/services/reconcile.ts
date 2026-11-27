@@ -5,7 +5,7 @@ import { audit, type Actor } from "./common";
 import { CANCEL_REASONS, batchPaySummary, cancelBatchItem, pendingQty } from "./batch-ops";
 import { itemGoodsTwd } from "./purchase";
 import { addSupplierPayment } from "./supplier-payments";
-import { isStoreKind } from "@/lib/labels";
+import { noReconcileKind } from "@/lib/labels";
 
 const itemSelect = {
   id: true,
@@ -40,7 +40,7 @@ export function batchReconcile(b: BatchLike & { items: ItemLike[] }) {
   }, { pending: 0, bought: 0, cut: 0 });
 }
 
-const needsCheck = (b: BatchLike) => b.status !== "CANCELLED" && !isStoreKind(b.supplierRef?.kind);
+const needsCheck = (b: BatchLike) => b.status !== "CANCELLED" && !noReconcileKind(b.supplierRef?.kind);
 
 /** 對單清單：還沒對完的團在上面；已對完只列還沒全部到貨的 */
 export async function reconcileList(t: Tx, filter: { supplier?: string; cat?: string; view?: string } = {}) {

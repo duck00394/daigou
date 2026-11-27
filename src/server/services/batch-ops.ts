@@ -8,7 +8,7 @@ import { recomputeOrder } from "./recompute";
 import { refreshBatchStatus } from "./inventory";
 import { batchOwnerKey, JOINT, sharePercents, splitByWeights, stockByOwner } from "./ownership";
 import { jointWeights } from "./joint";
-import { batchStage, isStoreKind } from "@/lib/labels";
+import { batchStage, noReconcileKind } from "@/lib/labels";
 
 // ── 基本資料 ──
 export function checkUrl(u: string | null | undefined) {
@@ -605,7 +605,7 @@ export async function dueByOwner(t: Tx, where: { categoryId?: string | null } = 
  * 已取消的團、實體店買的不用確認；已到貨的一定算買到
  */
 export function pendingQty(i: { qty: number; cancelledQty: number; confirmedQty: number; batch: { status: string; supplierRef?: { kind: string | null } | null } }, received: number) {
-  if (i.batch.status === "CANCELLED" || isStoreKind(i.batch.supplierRef?.kind)) return 0;
+  if (i.batch.status === "CANCELLED" || noReconcileKind(i.batch.supplierRef?.kind)) return 0;
   return Math.max(0, i.qty - i.cancelledQty - Math.max(i.confirmedQty, received));
 }
 

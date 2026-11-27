@@ -113,11 +113,12 @@ export function QuickPurchase(props: {
   // 儲存列的「已付」：實體店（存好就記付清）和合資（上面填誰付了多少）不用；新開的團總額含運費
   const payProp = (() => {
     if (pick === NEW) {
-      if (store || f.owner === JOINT) return null;
+      // 官網：存好自動記成全額付清，不用另外按
+      if (store || f.owner === JOINT || supplier?.official) return null;
       const twdFees = Object.entries(fees).reduce((a, [k, v]) => a + ((props.shipping.find((x) => x.id === k)?.currency ?? "TWD") === "TWD" ? Number(v) || 0 : 0), 0);
       return { payer: f.owner || me || null, extraTwd: twdFees + (Number(customFee) || 0) + (useMain ? Number(mainFee) || 0 : 0) };
     }
-    if (!chosen || chosen.ownerKey === JOINT || chosen.stage === "實體店購買") return null;
+    if (!chosen || chosen.ownerKey === JOINT || chosen.stage === "實體店購買" || chosen.official) return null;
     return { payer: chosen.ownerKey !== "none" ? chosen.ownerKey : me || null, extraTwd: 0 };
   })();
   const shown = suppliers.filter((x) => x.store === store);
@@ -474,7 +475,7 @@ export function QuickPurchase(props: {
                     <input aria-label="賣貨便運費" data-keep inputMode="numeric" className={`${inputCls} num min-h-9 w-16 text-right`} value={mainFee} onChange={(e) => setMainFee(e.target.value.replace(/\D/g, ""))} />
                   </span>
                 )}
-                {pickedSup?.official && <span className="w-full text-[12.5px] text-mute">官網：日幣商品未滿 ¥11,000 自動加運費 ¥990，關稅預設 10%</span>}
+                {pickedSup?.official && <span className="w-full text-[12.5px] text-mute">官網：日幣商品未滿 ¥11,000 自動加運費 ¥990、關稅預設 10%，存好直接記成全額付清，不用對單</span>}
               </div>
             )}
             {store && (
@@ -516,11 +517,11 @@ export function QuickPurchase(props: {
                 <h3 className="hidden text-[14px] font-semibold md:block">費用與進度</h3>
                 <div className="grid gap-3 md:grid-cols-2 md:items-start">
                   <div>
-                    <label className="flex items-center justify-between gap-2 text-[14px] font-medium text-ink-2">
+                    <label className="block text-[13px] font-medium text-ink-2">
                       關稅／稅金
-                      <span className="flex items-center gap-1.5">
-                        <input className={`${inputCls} num w-20 text-right`} inputMode="decimal" aria-label="關稅 %" value={f.duty} onChange={(e) => setF({ ...f, duty: e.target.value.replace(/[^\d.]/g, "") })} placeholder="0" />
-                        <span>%</span>
+                      <span className="mt-1 flex items-center gap-1.5">
+                        <input className={`${inputCls} num min-h-11 max-w-24 text-right`} inputMode="decimal" aria-label="關稅 %" value={f.duty} onChange={(e) => setF({ ...f, duty: e.target.value.replace(/[^\d.]/g, "") })} placeholder="0" />
+                        <span className="text-[14px]">%</span>
                       </span>
                     </label>
                     <p className="mt-1 text-[12px] text-mute">填了會用商品金額自動估出關稅，攤到每件的成本；之後加商品、改價格會自動重算。個別商品不同 % 到團頁面「編輯」另外填。</p>
@@ -646,8 +647,17 @@ export function QuickPurchase(props: {
                   else if (!p.error.includes("付清")) notify(`付款沒記到：${p.error}`);
                 }
               }
-              setSaved({ id, name, count, stocked, paid });
               const official = pick === NEW ? !!pickedSup?.official : !!chosen?.official;
+              // 官網買的：下單就付清，存好直接記成全額付清（合資要分誰付，照原本自己填）
+              const jointBatch = pick === NEW ? f.owner === JOINT : chosen?.ownerKey === JOINT;
+              if (official && !jointBatch) {
+                const who = pick === NEW ? f.owner || me : chosen && chosen.ownerKey !== "none" ? chosen.ownerKey : me;
+                const p = await payRemainingAction(id, who, payIdem.key);
+                payIdem.renew();
+                if (p.ok) paid = true;
+                else if (!p.error.includes("付清")) notify(`付款沒記到：${p.error}`);
+              }
+              setSaved({ id, name, count, stocked, paid });
               if (official) {
                 const si = await secondShipInfoAction(id);
                 setSecond(si.ok && si.data && si.data.rows.length ? { batchId: id, ...si.data } : null);

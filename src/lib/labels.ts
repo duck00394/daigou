@@ -221,6 +221,8 @@ export const supplierKind: Record<string, string> = {
 
 /** 自己去實體店買的（不是跟代購買）：買了就拿到、當場付清，不顯示代購進度 */
 export const isStoreKind = (kind: string | null | undefined) => kind === "STORE" || kind === "OFFICIAL_STORE";
+/** 不用對單：實體店（當場拿到）、日本官網（下單就確定買到） */
+export const noReconcileKind = (kind: string | null | undefined) => isStoreKind(kind) || kind === "OFFICIAL_ONLINE";
 
 /** 採購團進度（口語）：前三個自己點選，到手與否由收貨自動判斷 */
 export const batchProgress: Record<string, string> = {
