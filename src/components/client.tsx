@@ -212,7 +212,7 @@ export function ConfirmButton({
 
 // ── 欄位 ──
 export const inputCls =
-  "w-full rounded-lg border border-field bg-card px-3 py-2 text-[15px] text-ink placeholder:text-mute focus:border-ai focus:outline-none disabled:bg-line-2 disabled:text-mute";
+  "field-w rounded-lg border border-field bg-card px-3 py-2 text-[15px] text-ink placeholder:text-mute focus:border-ai focus:outline-none disabled:bg-line-2 disabled:text-mute";
 
 export function Field({ label, hint, error, children, className = "" }: { label: string; hint?: React.ReactNode; error?: string | null; children: (id: string) => React.ReactNode; className?: string }) {
   const id = useId();
@@ -229,7 +229,9 @@ export function Field({ label, hint, error, children, className = "" }: { label:
 }
 
 export function TextField({ label, hint, className, ...rest }: React.InputHTMLAttributes<HTMLInputElement> & { label: string; hint?: React.ReactNode }) {
-  return <Field label={label} hint={hint} className={className}>{(id) => <input id={id} className={inputCls} {...rest} />}</Field>;
+  // 數字格（金額、數量、匯率）：電腦版不拉滿整行，最多 12rem，比較好看；手機照樣佔滿一行好按
+  const short = rest.inputMode === "numeric" || rest.inputMode === "decimal";
+  return <Field label={label} hint={hint} className={className}>{(id) => <input id={id} className={short ? `${inputCls} md:max-w-48` : inputCls} {...rest} />}</Field>;
 }
 
 // ── 24 小時制時間：不用手機內建的時間選擇（iPhone 會顯示上午／下午），改成「時」「分」兩個下拉 ──

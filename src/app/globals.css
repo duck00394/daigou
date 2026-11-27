@@ -695,3 +695,10 @@ input[type="date"]::-webkit-date-and-time-value {
   text-align: left;
   margin: 0;
 }
+
+/* 輸入格預設佔滿一行；寫在 components 層，加 w-20、w-28 這類寬度就會蓋掉（數字格不要被拉得很長） */
+@layer components {
+  .field-w {
+    width: 100%;
+  }
+}

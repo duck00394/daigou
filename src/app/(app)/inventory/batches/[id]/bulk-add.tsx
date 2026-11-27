@@ -1065,7 +1065,7 @@ export function BulkAddGrid({
         <b className="text-[14px]">不知道單價？</b>
         <p className="text-[12px] text-mute">單價空著，填這批商品總共多少，存的時候平均分到每一件（之後知道再到「編輯」改）。</p>
         <label className="mt-1.5 flex items-center gap-2 text-[14px]">
-          商品總額
+          <span className="shrink-0">商品總額</span>
           <input className={`${inputCls} num w-32 text-right`} inputMode="numeric" aria-label="商品總額" value={lump} onChange={(e) => setLump(e.target.value)} placeholder="例：2700" />
           {fill.size > 0 && <span className="text-[13px] text-good" data-testid="lump-per">→ 每件約 {formatTwd(Number([...fill.values()][0]))}</span>}
         </label>
