@@ -2,7 +2,7 @@
 // 新增採購（一個畫面完成）：系列 → 這一團（代購、訂單編號、在哪訂的、誰的；其他收在「更多」）→ 買了什麼。
 // 系列選好縮成一行；代購用下拉選單（常用的排上面）；預設跟代購買、已請代購、台幣。
 import { Icon } from "@/components/icons";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Button, TextField, inputCls, notify, useIdemKey } from "@/components/client";
 import { BulkAddGrid } from "../inventory/batches/[id]/bulk-add";
@@ -75,8 +75,9 @@ export function QuickPurchase(props: {
   const [fees, setFees] = useState<Record<string, string>>({});
   const [supErr, setSupErr] = useState(false);
   const [customFee, setCustomFee] = useState<string | null>(null);
-  // 賣貨便運費：每一團預設 38，一直顯示在「這一團」裡，可以直接改（不收填 0）
+  // 賣貨便運費：勾了才加（預設勾、38 元可改）；吉伊卡哇官網買的預設不勾
   const [mainFee, setMainFee] = useState("38");
+  const [useMain, setUseMain] = useState(true);
   const mainShip = props.shipping.find((x) => x.name.includes("賣貨便"));
   const [saved, setSaved] = useState<{ id: string; name: string; count: number; stocked: boolean; paid: boolean } | null>(null);
   // 日本官網買的：存好品項後，下面直接算二補運費（跟採購團明細同一個框）
@@ -114,7 +115,7 @@ export function QuickPurchase(props: {
     if (pick === NEW) {
       if (store || f.owner === JOINT) return null;
       const twdFees = Object.entries(fees).reduce((a, [k, v]) => a + ((props.shipping.find((x) => x.id === k)?.currency ?? "TWD") === "TWD" ? Number(v) || 0 : 0), 0);
-      return { payer: f.owner || me || null, extraTwd: twdFees + (Number(customFee) || 0) + (Number(mainFee) || 0) };
+      return { payer: f.owner || me || null, extraTwd: twdFees + (Number(customFee) || 0) + (useMain ? Number(mainFee) || 0 : 0) };
     }
     if (!chosen || chosen.ownerKey === JOINT || chosen.stage === "實體店購買") return null;
     return { payer: chosen.ownerKey !== "none" ? chosen.ownerKey : me || null, extraTwd: 0 };
@@ -125,6 +126,12 @@ export function QuickPurchase(props: {
   const pickedSup = shown.find((x) => x.id === f.supplierId);
   const supHits = supQ.trim() ? shown.filter((x) => x.name.toLowerCase().includes(supQ.trim().toLowerCase())).slice(0, 20) : [];
   const catName = cats.find((c) => c.id === categoryId)?.name ?? null;
+  // 換代購時套預設：吉伊卡哇官網 → 不加賣貨便運費、關稅 10%；換回別家就還原（使用者自己改過的關稅不動）
+  const officialPicked = !!pickedSup?.official;
+  useEffect(() => {
+    setUseMain(!officialPicked);
+    setF((x) => (officialPicked ? (x.duty.trim() ? x : { ...x, duty: "10" }) : x.duty === "10" ? { ...x, duty: "" } : x));
+  }, [officialPicked]);
 
   const chooseCategory = (id: string) => {
     setCategoryId(id);
@@ -154,8 +161,8 @@ export function QuickPurchase(props: {
         return { kind: m?.kind ?? "TW_DOMESTIC_SHIPPING", currency: m?.currency ?? "TWD", amount, note: m?.name ?? null };
       })
       .concat(!store && customFee && Number(customFee) > 0 ? [{ kind: "TW_DOMESTIC_SHIPPING", currency: "TWD" as const, amount: Number(customFee), note: null }] : [])
-      .concat(!store && Number(mainFee) > 0 ? [{ kind: mainShip?.kind ?? "TW_DOMESTIC_SHIPPING", currency: "TWD" as const, amount: Number(mainFee), note: "賣貨便" }] : []);
-    if (!store && !/^\d+$/.test(mainFee.trim())) {
+      .concat(!store && useMain && Number(mainFee) > 0 ? [{ kind: mainShip?.kind ?? "TW_DOMESTIC_SHIPPING", currency: "TWD" as const, amount: Number(mainFee), note: "賣貨便" }] : []);
+    if (!store && useMain && !/^\d+$/.test(mainFee.trim())) {
       notify("運費請填 0 以上的整數（不收填 0）");
       return null;
     }
@@ -456,13 +463,19 @@ export function QuickPurchase(props: {
             </div>
             {f.owner === JOINT && jointBox()}
             {!store && (
-              <label className="flex items-center gap-2 rounded-xl border border-line-2 bg-paper px-3 py-2 text-[14px]" data-testid="buy-ship-fee">
-                <span className="shrink-0 font-medium text-ink-2">運費（賣貨便）</span>
-                <span className="text-mute">NT$</span>
-                <input aria-label="賣貨便運費" data-keep inputMode="numeric" className={`${inputCls} num min-h-10 w-24 text-right`} value={mainFee} onChange={(e) => setMainFee(e.target.value.replace(/\D/g, ""))} />
-                {mainFee !== "38" && <button type="button" className="text-[13px] text-ai" onClick={() => setMainFee("38")}>改回 38</button>}
-                <span className="ml-auto text-[12px] text-mute">不收填 0</span>
-              </label>
+              <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 text-[14px]" data-testid="buy-ship-fee">
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" className="h-5 w-5 accent-ai" checked={useMain} onChange={(e) => setUseMain(e.target.checked)} aria-label="要不要加賣貨便的運費" />
+                  <span className="font-medium text-ink-2">賣貨便運費</span>
+                </label>
+                {useMain && (
+                  <span className="flex items-center gap-1 text-mute">
+                    NT$
+                    <input aria-label="賣貨便運費" data-keep inputMode="numeric" className={`${inputCls} num min-h-9 w-16 text-right`} value={mainFee} onChange={(e) => setMainFee(e.target.value.replace(/\D/g, ""))} />
+                  </span>
+                )}
+                {pickedSup?.official && <span className="w-full text-[12.5px] text-mute">官網：日幣商品未滿 ¥11,000 自動加運費 ¥990，關稅預設 10%</span>}
+              </div>
             )}
             {store && (
               <label className="flex items-center gap-2 rounded-xl border border-line-2 bg-paper p-3 text-[15px]">
@@ -655,7 +668,7 @@ export function QuickPurchase(props: {
             <span className="flex gap-2">
               {saved.stocked && <Link className="underline" href="/inventory?tab=stock&v=1">看庫存</Link>}
               <Link className="underline" href={`/inventory/batches/${saved.id}`}>看這一團</Link>
-              <button type="button" className="underline" onClick={() => { setPick(NEW); created.current = null; setSaved(null); setFees({}); setCustomFee(null); setMainFee("38"); setF((x) => ({ ...x, name: "", supplierId: "", deposit: "", orderNo: "", notes: "", duty: "" })); }}>再開新的一團</button>
+              <button type="button" className="underline" onClick={() => { setPick(NEW); created.current = null; setSaved(null); setFees({}); setCustomFee(null); setMainFee("38"); setUseMain(true); setF((x) => ({ ...x, name: "", supplierId: "", deposit: "", orderNo: "", notes: "", duty: "" })); }}>再開新的一團</button>
             </span>
           </div>
         )}

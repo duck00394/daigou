@@ -90,7 +90,10 @@ export async function createBatch(
       expectedAt: input.expectedAt ?? null,
     },
   });
+  // 吉伊卡哇官網（日本官網）：未滿 ¥11,000 運費 ¥990，先放一筆自動的，商品改了會自動重算（滿了變 0；刪掉就不再自動加）
+  if (sp?.kind === "OFFICIAL_ONLINE") await t.batchCost.create({ data: { batchId: batch.id, kind: "JP_DOMESTIC_SHIPPING", currency: "JPY", amount: OFFICIAL_SHIP_JPY, method: "BY_QTY", note: OFFICIAL_SHIP_NOTE } });
   for (const it of input.items ?? []) await addBatchItem(t, actor, batch.id, it);
+  if (sp?.kind === "OFFICIAL_ONLINE") await reallocateBatch(t, batch.id);
   await audit(t, actor, "batch.create", "PurchaseBatch", batch.id, { rateMicro, items: input.items?.length ?? 0, supplierId, orderedById, paymentResponsibleById, receivingResponsibleById });
   return batch;
 }
@@ -358,6 +361,7 @@ export async function deleteBatchCost(t: Tx, actor: Actor, costId: string) {
 /** 重新計算整個批次的共同費用分攤；每筆費用的分攤總和恰好等於費用台幣金額 */
 export async function reallocateBatch(t: Tx, batchId: string) {
   await syncAutoDuty(t, batchId);
+  await syncOfficialShip(t, batchId);
   const batch = await t.purchaseBatch.findUniqueOrThrow({ where: { id: batchId }, include: { items: true, costs: true } });
   const items = batch.items.filter((i) => i.qty - i.cancelledQty > 0);
   await t.costAllocation.deleteMany({ where: { batchCost: { batchId } } });
@@ -398,6 +402,20 @@ export function dutyOfItems(b: { dutyBp: number | null; rateMicro: number; items
       const bp = i.dutyBp ?? b.dutyBp ?? 0;
       return { id: i.id, bp, goods: itemGoodsTwd(i, b.rateMicro), duty: Math.round((itemGoodsTwd(i, b.rateMicro) * bp) / 10000) };
     });
+}
+
+export const OFFICIAL_SHIP_NOTE = "官網運費（未滿 ¥11,000 自動加）";
+export const OFFICIAL_SHIP_JPY = 990;
+export const OFFICIAL_FREE_JPY = 11000;
+
+/** 官網運費：日幣商品合計未滿 ¥11,000 → ¥990，滿了 → 0（只動自動加的那一筆） */
+async function syncOfficialShip(t: Tx, batchId: string) {
+  const auto = await t.batchCost.findFirst({ where: { batchId, note: OFFICIAL_SHIP_NOTE, currency: "JPY" }, select: { id: true, amount: true } });
+  if (!auto) return;
+  const items = await t.purchaseBatchItem.findMany({ where: { batchId }, select: { qty: true, cancelledQty: true, currency: true, estUnitCost: true, actualUnitCost: true } });
+  const goods = items.filter((i) => i.currency === "JPY").reduce((a, i) => a + Math.max(0, i.qty - i.cancelledQty) * (i.actualUnitCost ?? i.estUnitCost), 0);
+  const amount = goods >= OFFICIAL_FREE_JPY ? 0 : OFFICIAL_SHIP_JPY;
+  if (amount !== auto.amount) await t.batchCost.update({ where: { id: auto.id }, data: { amount } });
 }
 
 /** 依 % 重算自動的那筆關稅；沒有任何 % 就拿掉 */
