@@ -30,6 +30,7 @@ export default async function Shipping({ searchParams }: { searchParams: Promise
       <PageHeader
         title="出貨"
         sub="把到貨的預訂交給客人"
+        actions={<LinkButton href="/shipping/slips">出貨明細表</LinkButton>}
       />
       <nav className="flex flex-wrap gap-1" aria-label="分頁">
         {[["todo", "待出貨（依買家）"], ["order", "待出貨（依訂單）"], ["done", "出貨紀錄"]].map(([k, l]) => (
