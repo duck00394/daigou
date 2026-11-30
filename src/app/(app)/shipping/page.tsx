@@ -4,7 +4,7 @@ import { requireUser } from "@/server/auth";
 import { inventoryFor } from "@/server/services/mine";
 import { PageHeader, Section, TableWrap, Empty, LinkButton, TagChip, Badge } from "@/components/ui";
 import { formatTwd } from "@/lib/money";
-import { BuyerShipCard, ShipOwnerButton, ShipmentEdit, type ShipItem } from "./parts";
+import { BuyerShipCard, ShipAllButton, ShipOwnerButton, ShipmentEdit, type ShipItem } from "./parts";
 import { listOperators } from "@/server/services/operators";
 import { shipOwnerLabels } from "@/server/services/ship-owner";
 import { getView } from "@/server/view";
@@ -30,7 +30,7 @@ export default async function Shipping({ searchParams }: { searchParams: Promise
       <PageHeader
         title="出貨"
         sub="把到貨的預訂交給客人"
-        actions={<LinkButton href="/shipping/slips">出貨明細表</LinkButton>}
+        actions={<span className="flex flex-wrap gap-2">{tab !== "done" && <ShipAllButton />}<LinkButton href="/shipping/slips">出貨明細表</LinkButton></span>}
       />
       <nav className="flex flex-wrap gap-1" aria-label="分頁">
         {[["todo", "待出貨（依買家）"], ["order", "待出貨（依訂單）"], ["done", "出貨紀錄"]].map(([k, l]) => (

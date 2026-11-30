@@ -1,6 +1,7 @@
 "use client";
-import { useMemo, useState } from "react";
-import { Button, Modal, TextField, useRun, useIdemKey, inputCls, notify, DateTimeField } from "@/components/client";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useRouter } from "next/navigation";
+import { Button, Modal, TextField, useRun, useIdemKey, notify, DateTimeField } from "@/components/client";
 import { createShipmentAction, switchShipmentOwnerAction, updateShipmentAction } from "@/actions/ops";
 import { Choice } from "@/components/choice";
 import { bulkFlagsAction } from "@/actions/orders";
@@ -9,6 +10,70 @@ import { toDateTimeInput } from "@/lib/labels";
 export type ShipItem = { id: string; orderNo: string; orderId: string; name: string; spec: string | null; pending: number; reserved: number; packFlag: string; reservedBy?: string; ownerKey?: string | null; shippable?: number; wholeOrder?: boolean }; // shippable＝出貨排程算出來現在可以出幾件
 type Op = { id: string; name: string };
 const ownerOpts = (operators: Op[]) => [...operators.map((o) => ({ value: o.id, label: o.name })), { value: "joint", label: "合資的" }, { value: "none", label: "未指定的" }];
+
+/**
+ * 出貨：預設這位客人可以出的全部一起寄，不用一件一件勾
+ * 某件要晚點寄才按「延後寄」（這次不寄，留著下次）；按錯可以「改回一起寄」
+ */
+function ShipDefer({ name, can, pending, deferred, onToggle }: { name: string; can: number; pending: number; deferred: boolean; onToggle: () => void }) {
+  if (can <= 0) return <span className="text-[13px] text-mute">還沒到<span className="sr-only" data-k="can">0</span></span>;
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+      <span className={deferred ? "text-mute" : ""}>
+        <b className="num font-medium" data-k="can">{can}</b> 件{pending > can && <span className="ml-1 text-[12px] text-mute">（還差 {pending - can} 件沒到）</span>}
+      </span>
+      <button type="button" onClick={onToggle} aria-pressed={deferred} aria-label={`${name} ${deferred ? "改回一起寄" : "延後寄"}`} className={`min-h-9 rounded-lg border px-2.5 text-[13px] ${deferred ? "border-warn bg-warn-soft text-warn" : "border-line bg-card text-ink-2 hover:bg-line-2"}`}>
+        {deferred ? "延後寄（改回）" : "延後寄"}
+      </button>
+    </div>
+  );
+}
+
+// ── 「出貨全部」：頁面上每位客人到了的貨一次出（按了「延後寄」的不出） ──
+type Shipper = { name: string; count: number; ship: () => Promise<string | null> };
+const shippers = new Map<string, Shipper>();
+const subs = new Set<() => void>();
+let snap: Shipper[] = [];
+const emit = () => {
+  snap = [...shippers.values()];
+  subs.forEach((f) => f());
+};
+const subscribe = (f: () => void) => {
+  subs.add(f);
+  return () => subs.delete(f);
+};
+
+/** 頁面最上面的大按鈕：一次出全部；配送方式用客人預設的、出貨時間是現在 */
+export function ShipAllButton() {
+  const list = useSyncExternalStore(subscribe, () => snap, () => snap);
+  const ready = list.filter((x) => x.count > 0);
+  const total = ready.reduce((a, x) => a + x.count, 0);
+  const [busy, setBusy] = useState(false);
+  const router = useRouter();
+  if (!ready.length) return null;
+  return (
+    <Button
+      variant="primary"
+      loading={busy}
+      data-testid="ship-all"
+      onClick={async () => {
+        setBusy(true);
+        const bad: string[] = [];
+        let ok = 0;
+        for (const x of ready) {
+          const err = await x.ship();
+          if (err) bad.push(`${x.name}：${err}`);
+          else ok++;
+        }
+        setBusy(false);
+        notify(bad.length ? `出了 ${ok} 位，${bad.length} 位沒出：${bad.join("；")}` : `已出貨 ${ok} 位客人、${total} 件`);
+        router.refresh();
+      }}
+    >
+      出貨全部（{ready.length} 位、{total} 件）
+    </Button>
+  );
+}
 
 /** 一位買家的待出貨商品：勾選、填數量、建立出貨單（支援部分出貨） */
 export function BuyerShipCard({ buyerId, buyerName, defaultMethod, items, available, operators = [] }: { buyerId: string; buyerName: string; defaultMethod: string | null; items: ShipItem[]; available: Record<string, number>; operators?: Op[] }) {
@@ -29,15 +94,32 @@ export function BuyerShipCard({ buyerId, buyerName, defaultMethod, items, availa
   const needsAuto = lines.some((x) => x.q > canOf(x.i));
   const autoNeeded = lines.some((x) => x.q > x.i.reserved);
   const total = lines.reduce((s, x) => s + x.q, 0);
+  // 登記給「出貨全部」用：只出「可出」以內的（不會動到排在前面客人的貨）
+  useEffect(() => {
+    const safe = lines.filter((x) => x.q <= canOf(x.i));
+    shippers.set(buyerId, {
+      name: buyerName,
+      count: safe.reduce((a, x) => a + x.q, 0),
+      ship: async () => {
+        const r = await createShipmentAction({ buyerId, method: defaultMethod || null, trackingNo: null, shippedAt: toDateTimeInput(new Date()), note: null, items: safe.map((x) => ({ orderItemId: x.i.id, qty: x.q })), autoReserve: safe.some((x) => x.q > x.i.reserved), dedupeKey: idem.key, owner: null });
+        if (r.ok) idem.renew();
+        return r.ok ? null : r.error;
+      },
+    });
+    emit();
+    return () => {
+      shippers.delete(buyerId);
+      emit();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lines, buyerId, buyerName, defaultMethod, idem.key]);
   return (
     <div>
       <table className="w-full text-sm">
         <thead>
           <tr className="text-left text-[12px] text-mute">
             <th className="py-1 font-normal">商品／訂單</th>
-            <th className="px-1 text-right font-normal whitespace-nowrap">未出</th>
-            <th className="px-1 text-right font-normal whitespace-nowrap" title="已到貨、排給這一項可以出的數量（先下單的先分）">可出</th>
-            <th className="w-16 text-right font-normal">本次</th>
+            <th className="text-right font-normal" title="已到貨、排給這一項可以出的數量（先下單的先分）">這次寄</th>
           </tr>
         </thead>
         <tbody>
@@ -51,17 +133,16 @@ export function BuyerShipCard({ buyerId, buyerName, defaultMethod, items, availa
                 <div className="num mt-0.5 flex flex-wrap items-center gap-1 text-[12.5px]"><a href={`/orders/${i.orderId}`} className="whitespace-nowrap text-ai hover:underline">{i.orderNo}</a>{i.wholeOrder && <span className="inline-block rounded-full bg-good-soft px-1.5 text-[11px] whitespace-nowrap text-good" data-testid="whole-order">整張可出</span>}</div>
                 {i.reservedBy && <div className="text-[12px] text-mute" data-testid="reserved-by">保留的是：{i.reservedBy}</div>}
               </td>
-              <td className="num text-right">{i.pending}</td>
-              <td className={`num text-right ${canOf(i) === 0 ? "text-mute" : "font-medium"}`} data-k="can">{canOf(i)}</td>
+
               <td className="text-right">
-                <input className={`${inputCls} w-16 py-1 text-right`} inputMode="numeric" value={qty[i.id] ?? ""} onChange={(e) => setQty({ ...qty, [i.id]: e.target.value })} aria-label={`${i.name} 本次出貨數量`} />
+                <ShipDefer name={i.name} can={Math.min(canOf(i), i.pending)} pending={i.pending} deferred={!qty[i.id] && canOf(i) > 0} onToggle={() => setQty({ ...qty, [i.id]: qty[i.id] ? "" : String(Math.min(canOf(i), i.pending)) })} />
               </td>
             </tr>
           ))}
         </tbody>
       </table>
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <Button variant="primary" disabled={total === 0} onClick={() => setOpen(true)}>出貨 {total} 件</Button>
+        <Button disabled={total === 0} onClick={() => setOpen(true)}>出貨 {total} 件</Button>
         <Button small loading={pending} onClick={() => run(() => bulkFlagsAction(items.map((i) => i.id), { packFlag: "PREPARING" }), { success: "已標記備貨中" })}>標記備貨中</Button>
         <Button small loading={pending} onClick={() => run(() => bulkFlagsAction(items.filter((i) => canOf(i) > 0).map((i) => i.id), { packFlag: "READY" }), { success: "已標記已備妥" })}>標記已備妥</Button>
         <a href={`/shipping/pack?buyerId=${buyerId}`} target="_blank" rel="noopener" className="self-center text-[13px] text-ai hover:underline">包貨核對清單</a>
