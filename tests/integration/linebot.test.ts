@@ -81,8 +81,12 @@ describe("LINE 記帳機器人", () => {
     const a = first(await send("U1", "野餐系列\nQQ 吉伊 已轉500"));
     expect(a.text).toContain("沒有「野餐系列」");
     expect(await prisma.purchaseBatch.count()).toBe(0);
-    const b = first(await tap("U1", "cat|new"));
+    const k = first(await tap("U1", "cat|new"));
+    expect(k.text).toContain("是哪一種");
+    const store = k.quick!.find((q) => q.label === "店舖限定")!.data!;
+    const b = first(await tap("U1", store));
     expect(b.text).toContain("還沒有：吉伊");
+    expect((await prisma.category.findFirst({ where: { name: "野餐系列" } }))?.type).toBe("STORE_LIMITED");
     const c = first(await tap("U1", b.quick!.find((q) => q.label === "全部新建")!.data!));
     expect(c.text).toContain("記好了：野餐系列");
     expect(await prisma.product.count({ where: { name: "吉伊" } })).toBe(1);
@@ -191,7 +195,8 @@ describe("LINE 記帳機器人：系列在上、代購在下", () => {
     expect(b.text).toContain("哪一個是系列");
     const c = first(await tap("U1", "head|0"));
     expect(c.text).toContain("沒有「夏日祭」");
-    const d = first(await tap("U1", "cat|new"));
+    first(await tap("U1", "cat|new"));
+    const d = first(await tap("U1", "ctype|0"));
     expect(d.text).toContain("還沒有：浴衣 吉伊");
     const e = first(await tap("U1", "pick|all|new"));
     expect(e.text).toContain("記好了：夏日祭");

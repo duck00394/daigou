@@ -6,7 +6,8 @@ import { BizError, type Tx } from "@/server/db";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
 import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, type CommitLine, type ResolvedLine } from "./ledger";
-import { addProductAlias, saveCategory } from "./catalog";
+import { addProductAlias, saveCategory, listCustomCategoryTypes } from "./catalog";
+import { categoryType } from "@/lib/labels";
 import { alt, parseLedger, DEFAULT_RULES, type LedgerRules } from "@/lib/ledger-parse";
 
 const BOT: Actor = { userId: null };
@@ -176,7 +177,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 }
 
 // ── 等使用者選的 ──
-type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; eventId: string; at: number };
+type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null };
@@ -288,13 +289,31 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
       const name = p.seriesName?.trim();
       if (!name) return [{ text: "請重新傳一次，第一行寫系列名稱。" }];
       const exist = (await activeCats(t)).find((c) => normalizeKey(c.name) === normalizeKey(name));
-      const cat = exist ?? (await saveCategory(t, BOT, null, { name }));
-      p.catId = cat.id;
+      if (exist) p.catId = exist.id;
+      else {
+        // 新系列：先選種類（跟 APP「種類與系列管理」一樣）
+        const custom = await listCustomCategoryTypes(t);
+        p.typeOpts = [
+          ...["STORE_LIMITED", "FESTIVAL", "REGION", "SERIES", "ICHIBAN"].map((k) => ({ type: k, custom: null, label: categoryType[k] })),
+          ...custom.slice(0, 6).map((c) => ({ type: "CUSTOM", custom: c, label: c })),
+          { type: "GENERAL", custom: null, label: categoryType.GENERAL },
+        ];
+        p.at = Date.now();
+        await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
+        return [{ text: `新系列「${name}」是哪一種？`, quick: p.typeOpts.map((o, i) => ({ label: o.label, data: `ctype|${i}` })) }];
+      }
     } else {
       const cat = await t.category.findUnique({ where: { id: a }, select: { id: true } });
       if (!cat) return [{ text: "找不到這個系列，請重新傳一次。" }];
       p.catId = cat.id;
     }
+  } else if (kind === "ctype") {
+    const o = p.typeOpts?.[Number(a)];
+    const name = p.seriesName?.trim();
+    if (!o || !name) return [{ text: "請重新傳一次。" }];
+    const exist = (await activeCats(t)).find((c) => normalizeKey(c.name) === normalizeKey(name));
+    const cat = exist ?? (await saveCategory(t, BOT, null, { name, type: o.type as Parameters<typeof saveCategory>[3]["type"], customType: o.custom }));
+    p.catId = cat.id;
   } else if (kind === "head") {
     p.seriesHead = Number(a) === 1 ? 1 : 0;
   } else if (kind === "pick") {
