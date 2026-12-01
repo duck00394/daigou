@@ -2,7 +2,7 @@
 // 這裡不驗證 Cookie 內容；所有頁面、Server Action 與 API 仍會在伺服器端完整驗證。
 import { NextResponse, type NextRequest } from "next/server";
 
-const PUBLIC = ["/login", "/manifest.webmanifest", "/sw.js", "/api/rush/fire", "/api/line-bot"];
+const PUBLIC = ["/login", "/manifest.webmanifest", "/sw.js", "/api/rush/fire", "/api/line-bot", "/line-richmenu.jpg"];
 
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;

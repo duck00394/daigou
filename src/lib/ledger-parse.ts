@@ -22,6 +22,7 @@ const half = (s: string) =>
     .replace(/[＊✕✖×xX]/g, (c, i, all) => (/\d/.test(all[i + 1] ?? "") ? "*" : c))
     .replace(/＊/g, "*")
     .replace(/，/g, ",")
+    .replace(/[$＄]\s*(?=\d)/g, "")
     .replace(/\uFE0F/g, "");
 
 const num = (s: string) => Number(s.replace(/,/g, ""));
@@ -161,7 +162,7 @@ export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?:
   if (opts.seriesFirst && rows.length) series = rows.shift()!;
   const lines: LedgerLine[] = [];
   const ignored: string[] = [];
-  if (rows.some((r) => GROUP.test(half(r)))) return { ...parseBlocks(rows, rules, opts.seriesName ?? null), block: true as const };
+  if (rows.some((r) => GROUP.test(half(r))) || (rows.length >= 3 && plainLine(rows[0], rules) && plainLine(rows[1], rules) && itemLine(rows[2]))) return { ...parseBlocks(rows, rules, opts.seriesName ?? null), block: true as const };
   // 只有金額的行（「20賣貨便」「已轉2056」）是上一個代購的，接到上一行
   const { AMT } = compile(rules);
   for (const r of rows) {
@@ -185,6 +186,26 @@ export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?:
     lines.push(l);
   }
   return { series, lines, ignored, heads: [] as string[], block: false as const };
+}
+
+/** 只有名字的一行（系列或代購）：沒有數字、沒有 + * */
+const plainLine = (r: string, rules: LedgerRules) => {
+  const h = half(r).trim();
+  return !!h && h.length <= 24 && !/\d|[+＋*×]/.test(h) && !compile(rules).AMT.test(h);
+};
+/** 一行角色：有 + 或 * 或「各1」或「醫生師傅1」這種 */
+const itemLine = (r: string) => /[+＋*×]|各\s*\d|[^\d\s]\d{1,2}(?!\d)/.test(half(r));
+/** 「醫生師傅1醫生兔兔1」→「醫生師傅*1 醫生兔兔*1」；「A+B 各1」→ 每個 1 隻 */
+function expandItems(h: string) {
+  let each: number | null = null;
+  const e = /各\s*(\d+)\s*(?:隻|個)?/.exec(h);
+  if (e) {
+    each = Number(e[1]);
+    h = h.replace(e[0], " ");
+  }
+  h = h.replace(/\*(\d+)(?=[^\d\s+＋,、])/g, "*$1 ");
+  h = h.replace(/([^\d\s+＋*×,、])(\d{1,2})(?!\d|\s*(?:賣貨便|運費|元|\/|只|隻|個))/g, "$1*$2 ");
+  return { h, each };
 }
 
 /** 「鎌倉大佛 792/只 吉伊*1+兔兔*1+栗子*2」：品項、每隻價錢、角色*數量 */
@@ -223,15 +244,8 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
     l.need2 ||= x.need2;
     if (x.total != null) l.total = x.total;
   };
-  for (const r of rows) {
-    const h = half(r);
-    const g = GROUP.exec(h);
-    if (g) {
-      if (!cur) {
-        if (!headers.length) {
-          ignored.push(r);
-          continue;
-        }
+  const start = (): LedgerLine | null => {
+    if (!headers.length) return null;
         // 兩行：一行代購、一行系列（「系列在上、代購在下」也可以：跟系列名稱一樣的那行是系列）
         let ai = 0;
         if (headers.length >= 2 && seriesName && sameSeries(headers[0], seriesName) && !sameSeries(headers[1], seriesName)) ai = 1;
@@ -246,6 +260,16 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
         ignored.push(...headers.slice(2));
         headers = [];
         lines.push(cur);
+    return cur;
+  };
+  for (const r of rows) {
+    const h = half(r);
+    const g = GROUP.exec(h);
+    if (g) {
+      if (!cur) cur = start();
+      if (!cur) {
+        ignored.push(r);
+        continue;
       }
       const sub = parseLine(`_ ${g[3]}`, rules);
       const price = num(g[2]);
@@ -266,10 +290,27 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
       else ignored.push(r);
       continue;
     }
+    // 一行角色（沒有每隻價錢）：「醫生師傅+醫生兔兔 各1」「醫生師傅1醫生兔兔1」
+    if ((cur || headers.length >= 2) && !plainLine(r, rules) && itemLine(r)) {
+      if (!cur) cur = start();
+      if (!cur) {
+        ignored.push(r);
+        continue;
+      }
+      const { h: x, each } = expandItems(h);
+      const sub = parseLine(`_ ${x}`, rules);
+      for (const it of sub?.items ?? []) cur.items.push({ ...it, qty: each != null && it.qty === 1 ? each : it.qty });
+      if (sub) {
+        addAmounts(cur, sub);
+        cur.skipped.push(...sub.skipped);
+      }
+      cur.raw += `\n${r}`;
+      continue;
+    }
     // 名字那行：新的一塊
     cur = null;
     headers.push(r);
   }
   ignored.push(...headers);
-  return { series, lines, ignored, heads };
+  return { series: series as string | null, lines, ignored, heads: heads as string[] };
 }

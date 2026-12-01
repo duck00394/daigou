@@ -24,3 +24,16 @@ export async function unbindLineAction(lineUserId: string) {
     return { ok: true };
   });
 }
+
+/** 聊天室下方固定選單：用伺服器上的機器人金鑰建立（金鑰不經過瀏覽器） */
+export async function setupRichMenuAction() {
+  return run(async (a) => {
+    const token = (process.env.LINE_BOT_ACCESS_TOKEN || "").trim();
+    if (!token) throw new BizError("伺服器還沒設定機器人的金鑰");
+    const { appUrl } = await import("@/server/line");
+    const r = await B.setupRichMenu(token, `${appUrl()}/line-richmenu.jpg`);
+    const { audit } = await import("@/server/services/common");
+    await tx((t) => audit(t, a, "linebot.richmenu", "AppSetting", "richmenu", { id: r.id }));
+    return { ok: true };
+  });
+}

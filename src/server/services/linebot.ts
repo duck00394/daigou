@@ -5,7 +5,7 @@ import { randomInt, randomBytes, createHmac, timingSafeEqual } from "node:crypto
 import { BizError, type Tx } from "@/server/db";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
-import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, agentOf, saveAgentAlias, AgentAsk, type Status, type CommitLine, type ResolvedLine } from "./ledger";
+import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, agentOf, agentExact, saveAgentAlias, AgentAsk, type Status, type CommitLine, type ResolvedLine } from "./ledger";
 import { addProductAlias, saveCategory, listCustomCategoryTypes } from "./catalog";
 import { categoryType } from "@/lib/labels";
 import { seriesProfit } from "./preorder";
@@ -187,7 +187,28 @@ type Pending = { text: string; catId: string | null; seriesFirst: boolean; serie
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[] };
 
+/** 回覆的最後一則沒有按鈕時，附上常用的問法（點了就問，不用打字） */
+export const DEFAULT_QUICK: QuickItem[] = [
+  { label: "庫存", text: "庫存" },
+  { label: "總結", text: "總結" },
+  { label: "已付款未到貨", text: "已付款未到貨" },
+  { label: "還欠多少", text: "還欠多少" },
+  { label: "待出貨", text: "待出貨" },
+  { label: "未確認", text: "未確認" },
+  { label: "在路上", text: "在路上" },
+  { label: "說明", text: "說明" },
+];
+
 export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMessage[] | null> {
+  const out = await handleEvent0(t, ev, appUrl);
+  if (out?.length) {
+    const last = out[out.length - 1];
+    if (!last.quick?.length) out[out.length - 1] = { ...last, quick: DEFAULT_QUICK };
+  }
+  return out;
+}
+
+async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMessage[] | null> {
   const text = (ev.text ?? "").trim();
   // 綁定：還沒綁也要能用
   const bm = text.match(/^綁定\s*(\d{6})$/);
@@ -207,6 +228,9 @@ export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<
     // 已付款、還沒到貨：「已付款未到貨」「付了沒到」「鎌倉 已付未到」
     const pu = text.match(/^(.*?)\s*(?:已付款?|已轉帳?|付了|付清|已付清)\s*(?:但|，|,)?\s*(?:未|沒|還沒|尚未)(?:有)?(?:到貨|到|收到)(?:的)?(?:有哪些|有什麼|嗎|？|\?)*$/s) ?? text.match(/^(.*?)\s*(?:未到貨|還沒到)(?:但|，|,)?\s*(?:已付款?|已付|付了)(?:的)?(?:有哪些|嗎|？|\?)*$/s);
     if (pu) return [await paidNotArrived(t, owner, (pu[1] ?? "").trim(), appUrl)];
+    // 常用的問法（前面可以加系列）
+    const qa = await tryQuestion(t, owner, text, appUrl);
+    if (qa) return qa;
     // 「庫存」「庫存 ANA」「ANA 庫存」「ANA庫存」
     // 總結：「總結」看全部系列，「鎌倉 總結」看一個系列
     const sum0 = text.match(/^(?:總結|總覽|結算|摘要)\s*(.*)$/s) ?? text.match(/^(.+?)\s*(?:的)?(?:總結|總覽|結算|摘要)$/s);
@@ -294,6 +318,10 @@ function help(name: string, r: LedgerRules = DEFAULT_RULES): BotMessage {
       "賺多少：鎌倉 成本&賺多少",
       "總結：總結／鎌倉 總結（賣多少、賺多少、在路上、付錢了沒）",
       "已付款未到貨：已付款未到貨／鎌倉 已付款未到貨",
+      "還欠多少：還欠多少／ANA 還欠多少（也可以：欠誰錢、還沒付）",
+      "待出貨：待出貨／誰還沒寄／客訂",
+      "未確認：未確認有哪些；在路上：在路上／還沒到",
+      "代購要退：要退多少；剩多少：ANA 剩多少（＝庫存）",
     ].join("\n"),
     quick: [{ label: "庫存", text: "庫存" }],
   };
@@ -1256,20 +1284,19 @@ async function smartHelp(t: Tx, owner: string, text: string): Promise<BotMessage
   const agents = [...new Set(bs.map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter(Boolean))];
   const agent = agents.find((a) => words.some((w) => normalizeKey(w) === normalizeKey(a))) ?? agents[0] ?? "QQ";
   if (!cat && bs[0]?.categoryId) cat = mine.find((c) => c.id === bs[0].categoryId) ?? null;
-  const series = cat?.name ?? "鎌倉";
+  const series = cat?.name ?? "診所";
   const short = series.length > 6 ? series.split(/\s+/).pop()!.slice(0, 4) : series;
-  const prod = bs.flatMap((b) => b.items.map((i) => i.product.name)).find(Boolean);
-  const ch = prod ? shortName(prod, series).replace(/\s+/g, "") : "吉伊";
+  // 範例只用簡單的角色名稱，看得懂格式就好
   const T = {
-    pay: { name: "付錢給代購", ex: [`${agent} ${series} 已付清3165 尾款65賣貨便`, `${agent} ${series} ${r.paid[0]}1000`, `${series} 付款完成（整個系列都付清）`] },
-    cut: { name: "沒買到、砍單", ex: [`${agent} ${ch}${r.cut[0]}`, `${series}\n${agent} ${ch}全砍，其餘已匯款，留20賣貨便`] },
-    sell: { name: "賣出、上架", ex: [`賣 ${short}${ch} *1 $900 koca`, `${short}\n${ch}*1 賣貨便上架`, `${short}\n${ch}*1 下架`] },
+    buy: { name: "記新的採購", ex: [`${series}　　← 第一行：系列`, `${agent}　　← 第二行：代購`, "醫生師傅*1+醫生兔兔*2　← 角色*幾隻，用 + 連起來", "總共3453　← 或「已轉3453」"] },
+    pay: { name: "付錢給代購", ex: [`${agent} ${series} 已轉3453`, `${agent} ${series} 已付清3165 尾款65賣貨便`] },
+    cut: { name: "沒買到", ex: [`${agent} 醫生兔兔${r.cut[0]}`] },
+    sell: { name: "賣出", ex: [`賣 ${short}醫生兔兔 *1 $900 koca`] },
     arrive: { name: "到貨", ex: [`${series} 已全部到貨`] },
     refund: { name: "代購退錢", ex: [`${agent} ${r.refund[0]}500`] },
-    stock: { name: "查庫存", ex: [`${short} 庫存`, "庫存"] },
-    profit: { name: "查賺多少", ex: [`${short} 成本&賺多少`] },
-    sum: { name: "總結", ex: [`${short} 總結`, "總結"] },
-    buy: { name: "記新的採購", ex: [`${series}\n${agent} ${ch}*2 ${r.paid[0]}1500 20${r.ship[0]}`, `${series}\n${agent}\n品項 792/只 ${ch}*1+角色*2`] },
+    stock: { name: "查庫存", ex: [`${short} 庫存`] },
+    profit: { name: "查賺多少", ex: [`${short} 賺多少`] },
+    sum: { name: "總結", ex: [`${short} 總結`] },
   } as const;
   type K = keyof typeof T;
   const hit: K[] = [];
@@ -1282,9 +1309,12 @@ async function smartHelp(t: Tx, owner: string, text: string): Promise<BotMessage
   if (has(/庫存|剩/)) hit.push("stock");
   if (has(/賺|成本|利潤/)) hit.push("profit");
   if (has(/總結|總覽|結算/)) hit.push("sum");
-  const show: K[] = hit.length ? hit : ["buy", "pay", "sell", "stock", "sum"];
-  const lines = [`看不懂「${cut(text.replace(/\n/g, " "), 30)}」的意思，沒有記。`, hit.length ? "你可能是要這樣寫：" : "可以參考這些寫法："];
+  // 有很多行、有 + 或 * 的，多半是在記採購
+  if (/\n/.test(text.trim()) || /[+＋*]/.test(text)) hit.unshift("buy");
+  const show: K[] = hit.length ? [...new Set(hit)].slice(0, 2) : ["buy"];
+  const lines = ["看不懂，沒有記。", "照這個格式打："];
   for (const k of show) lines.push("", `【${T[k].name}】`, ...T[k].ex);
+  lines.push("", "其他寫法傳「說明」");
   return { text: lines.join("\n"), quick: [{ label: `${cut(short, 8)} 庫存`, text: `${short} 庫存` }, { label: `${cut(short, 8)} 總結`, text: `${short} 總結` }, { label: "全部寫法", text: "說明" }] };
 }
 
@@ -1341,4 +1371,178 @@ async function paidNotArrived(t: Tx, owner: string, q: string, appUrl: string): 
   body.push(pair(`合計 ${rows.length} 筆、沒到 ${tw} 隻`, `已付 NT$ ${nt(tp)}`, { weight: "bold" }, { weight: "bold" }));
   const text = `已付款、還沒到貨：\n${rows.map((r) => `${r.cat}｜${r.agent}：沒到 ${r.waiting} 隻、已付 ${nt(r.paid)}${r.due ? `、還要轉 ${nt(r.due)}` : "、付清"}`).join("\n")}`;
   return { text, flex: bubble("已付款、還沒到貨", q ? cats.map((c) => c.name).join("、") : "全部系列", body, [linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/inventory` })], "giga") };
+}
+
+// ── 常用的問法 ──
+// 還欠多少／欠誰錢／還沒付；要退多少；待出貨／客訂／誰還沒寄；未確認；在路上／還沒到；剩多少（＝庫存）；賺多少（＝總結）
+const Q = {
+  due: /(還欠|欠誰|欠多少|還要付|要付多少|還要轉|要轉多少|還沒付|未付款|沒付款|尾款)/,
+  owed: /(要退多少|誰要退|退我多少|多轉|多付)/,
+  ship: /(待出貨|還沒出貨|未出貨|誰還沒寄|還沒寄|客訂|客定|要寄)/,
+  unsure: /(未確認|還沒確認|不一定|沒確定|待確認)/,
+  road: /(在路上|還沒到|未到貨|沒到貨|還在路上)/,
+  stock: /(剩多少|剩幾隻|還剩|有什麼貨|現貨|還有幾隻|有幾隻)/,
+  profit: /^(賺多少|賺了多少|總共賺|賺多少錢)[?？]*$/,
+};
+const tail = /(有哪些|有什麼|有誰|多少|嗎|呢|[?？])*$/;
+
+function seriesPart(text: string, re: RegExp) {
+  return text.replace(re, " ").replace(tail, "").replace(/(的|還有|目前|現在|全部|錢|款項|款|了)/g, " ").replace(tail, "").trim();
+}
+
+type QRow = { main: string; sub?: string; cols: { text: string; color?: string; bold?: boolean }[] };
+function listCard(eyebrow: string, title: string, heads: [string, number][], rows: QRow[], foot: Record<string, unknown>[], appUrl: string, path = "/ledger") {
+  const body: Record<string, unknown>[] = [
+    { type: "box", layout: "horizontal", spacing: "sm", ...headPad, contents: heads.map(([h, f], i) => tx_(h, { flex: f, size: "xxs", color: MUTE, align: i ? "end" : "start", wrap: false })) },
+    sep("sm"),
+  ];
+  rows.slice(0, 25).forEach((r, i) =>
+    body.push({
+      type: "box",
+      layout: "horizontal",
+      spacing: "sm",
+      ...zebra(i),
+      contents: [
+        { type: "box", layout: "vertical", flex: heads[0][1], contents: [tx_(r.main, { size: "xs", wrap: false, weight: "bold" }), ...(r.sub ? [tx_(r.sub, { size: "xxs", color: MUTE, wrap: false })] : [])] },
+        ...r.cols.map((c, j) => tx_(c.text, { flex: heads[j + 1][1], size: "xs", align: "end", wrap: false, color: c.color ?? INK, weight: c.bold ? "bold" : "regular" })),
+      ],
+    }),
+  );
+  if (rows.length > 25) body.push(tx_(`……還有 ${rows.length - 25} 筆，打開 APP 看`, { size: "xs", color: MUTE }));
+  if (foot.length) body.push(sep("lg"), ...foot);
+  return bubble(eyebrow, title, body, [linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}${path}` })], "giga");
+}
+
+/** 每個代購（分系列）：應付、已轉、還要轉、代購要退、還沒到幾隻、未確認幾隻 */
+async function agentRows(t: Tx, owner: string, cats: Cat[]) {
+  const bs = await t.purchaseBatch.findMany({
+    where: { orderedById: owner, status: { not: "CANCELLED" }, categoryId: { in: cats.map((c) => c.id) } },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, categoryId: true, supplier: true, supplierRef: { select: { name: true } }, items: { select: { qty: true, cancelledQty: true, confirmedQty: true, receivingLines: { select: { receivedQty: true } } } } },
+  });
+  const { batchPaySummary } = await import("./batch-ops");
+  const pay = await batchPaySummary(t, bs.map((b) => b.id));
+  const map = new Map<string, { cat: string; agent: string; total: number; paid: number; waiting: number; unsure: number; order: number }>();
+  const order = new Map(cats.map((c, i) => [c.id, i]));
+  for (const b of bs) {
+    const agent = b.supplierRef?.name ?? b.supplier ?? "代購";
+    const key = `${b.categoryId}|${agent}`;
+    const x = map.get(key) ?? { cat: cats.find((c) => c.id === b.categoryId)?.name ?? "", agent, total: 0, paid: 0, waiting: 0, unsure: 0, order: order.get(b.categoryId ?? "") ?? 0 };
+    const p = pay.get(b.id);
+    x.total += p?.totalTwd ?? 0;
+    x.paid += p?.paidTwd ?? 0;
+    for (const i of b.items) {
+      const active = i.qty - i.cancelledQty;
+      x.waiting += Math.max(0, active - i.receivingLines.reduce((a, l) => a + l.receivedQty, 0));
+      x.unsure += Math.max(0, active - i.confirmedQty);
+    }
+    map.set(key, x);
+  }
+  return [...map.values()].sort((a, b) => a.order - b.order);
+}
+
+async function tryQuestion(t: Tx, owner: string, text: string, appUrl: string): Promise<BotMessage[] | null> {
+  if (/\n/.test(text.trim()) || text.length > 30) return null;
+  // 有金額的是在記帳，不是在問
+  if (/\d{2,}/.test(text)) return null;
+  const kind = (Object.keys(Q) as (keyof typeof Q)[]).find((k) => Q[k].test(text));
+  if (!kind) return null;
+  if (kind === "stock") return stock(t, owner, seriesPart(text, Q.stock), 0);
+  if (kind === "profit") return summary0(t, owner, "", appUrl);
+  const mine = await myCats(t, owner);
+  if (!mine.length) return [{ text: "你還沒有記過採購。" }];
+  const q = seriesPart(text, Q[kind]);
+  let cats = mine;
+  let agentQ: string | null = null; // 「星願 還欠多少」：只看這個代購
+  if (q) {
+    const hit = matchCats(mine, q);
+    if (hit.length) cats = hit;
+    else {
+      const name = await agentExact(t, q);
+      const all = await agentRows(t, owner, mine);
+      const k = normalizeKey(q);
+      const match = name ? [name] : [...new Set(all.map((r) => r.agent).filter((a) => normalizeKey(a).includes(k)))];
+      if (match.length !== 1) return null; // 前面不是系列、也不是代購：交給別的
+      agentQ = match[0];
+    }
+  }
+  const title = agentQ ?? (q ? cats.map((c) => c.name).join("、") : "全部系列");
+  const rowsOf = async () => (await agentRows(t, owner, cats)).filter((r) => !agentQ || r.agent === agentQ);
+  if (kind === "due" || kind === "owed") {
+    const rows = (await rowsOf()).filter((r) => (kind === "due" ? r.total - r.paid > 0 : r.paid - r.total > 0));
+    if (!rows.length) return [{ text: kind === "due" ? "代購的錢都付清了。" : "沒有代購要退錢。" }];
+    const sumv = rows.reduce((a, r) => a + Math.abs(r.total - r.paid), 0);
+    const label = kind === "due" ? "還要轉" : "代購要退";
+    const text2 = `${label}：\n${rows.map((r) => `${r.cat}｜${r.agent}：${label} ${nt(Math.abs(r.total - r.paid))}`).join("\n")}\n合計 ${nt(sumv)}`;
+    return [
+      {
+        text: text2,
+        flex: listCard(label, title, [["系列／代購", 6], ["應付", 3], ["已轉", 3], [label, 3]], rows.map((r) => ({ main: r.agent, sub: r.cat, cols: [{ text: nt(r.total) }, { text: nt(r.paid) }, { text: nt(Math.abs(r.total - r.paid)), color: kind === "due" ? ROSE : WARN, bold: true }] })), [pair(`合計 ${rows.length} 筆`, `NT$ ${nt(sumv)}`, { weight: "bold" }, { weight: "bold", color: kind === "due" ? ROSE : WARN })], appUrl, "/payables"),
+      },
+    ];
+  }
+  if (kind === "road" || kind === "unsure") {
+    const rows = (await rowsOf()).filter((r) => (kind === "road" ? r.waiting > 0 : r.unsure > 0));
+    if (!rows.length) return [{ text: kind === "road" ? "沒有還在路上的。" : "沒有未確認的（都對過單了）。" }];
+    const n = rows.reduce((a, r) => a + (kind === "road" ? r.waiting : r.unsure), 0);
+    const label = kind === "road" ? "在路上" : "未確認";
+    const text2 = `${label}：\n${rows.map((r) => `${r.cat}｜${r.agent}：${kind === "road" ? `沒到 ${r.waiting} 隻` : `未確認 ${r.unsure} 隻`}${r.total - r.paid > 0 ? `、還要轉 ${nt(r.total - r.paid)}` : "、付清"}`).join("\n")}`;
+    return [
+      {
+        text: text2,
+        flex: listCard(
+          label,
+          title,
+          [["系列／代購", 6], [kind === "road" ? "沒到" : "未確認", 3], ["付款", 3]],
+          rows.map((r) => ({ main: r.agent, sub: r.cat, cols: [{ text: `${kind === "road" ? r.waiting : r.unsure} 隻`, bold: true, color: kind === "unsure" ? WARN : INK }, r.total - r.paid > 0 ? { text: `差 ${nt(r.total - r.paid)}`, color: ROSE } : { text: "付清", color: GOOD }] })),
+          [pair(`合計 ${rows.length} 筆`, `${n} 隻`, { weight: "bold" }, { weight: "bold" }), ...(kind === "unsure" ? [tx_("對完代購可以傳：YUANS 其餘已匯款（沒砍的都算買到）", { size: "xxs", color: MUTE })] : [])],
+          appUrl,
+          kind === "road" ? "/inventory" : "/reconcile",
+        ),
+      },
+    ];
+  }
+  // 待出貨：客人訂了、還沒給的
+  const rows: QRow[] = [];
+  let n = 0;
+  for (const c of cats) {
+    const v = await ledgerView(t, { categoryId: c.id, owner });
+    for (const x of v.chars.filter((x) => x.demand > 0)) {
+      n += x.demand;
+      rows.push({ main: shortName(x.name, c.name), sub: c.name, cols: [{ text: `${x.demand} 隻`, bold: true, color: ROSE }, { text: `現有 ${x.onHand}`, color: x.onHand >= x.demand ? GOOD : MUTE }] });
+    }
+  }
+  if (!rows.length) return [{ text: "沒有待出貨的。" }];
+  const text2 = `待出貨（客訂還沒給）：\n${rows.map((r) => `${r.sub}｜${r.main}：${r.cols[0].text}（${r.cols[1].text}）`).join("\n")}`;
+  return [{ text: text2, flex: listCard("待出貨（客訂還沒給）", title, [["系列／角色", 6], ["客訂", 3], ["手上", 3]], rows, [pair(`合計 ${rows.length} 種`, `${n} 隻`, { weight: "bold" }, { weight: "bold" }), tx_("手上是綠色的＝貨到了，可以寄", { size: "xxs", color: MUTE })], appUrl, "/shipping") }];
+}
+
+// ── 聊天室下方固定選單（六個按鈕）：在 APP 設定按一下就建立，換掉舊的 ──
+const MENU_NAME = "代購帳房 常用";
+const MENU_CELLS = ["庫存", "總結", "還欠多少", "已付款未到貨", "待出貨", "說明"];
+
+export async function setupRichMenu(token: string, imageUrl: string) {
+  const api = async (url: string, init: RequestInit) => {
+    const r = await fetch(url, { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers ?? {}) }, cache: "no-store" });
+    if (!r.ok) throw new BizError(`LINE 回應錯誤（${r.status}）：${(await r.text()).slice(0, 200)}`);
+    return r;
+  };
+  const W = 2500;
+  const H = 1686;
+  const areas = MENU_CELLS.map((text, i) => ({
+    bounds: { x: Math.round(((i % 3) * W) / 3), y: i < 3 ? 0 : H / 2, width: Math.round(W / 3), height: H / 2 },
+    action: { type: "message", label: text, text },
+  }));
+  const img = await fetch(imageUrl, { cache: "no-store" });
+  if (!img.ok) throw new BizError("找不到選單圖片");
+  const bytes = Buffer.from(await img.arrayBuffer());
+  // 舊的（同名的）先刪掉
+  const list = (await (await api("https://api.line.me/v2/bot/richmenu/list", { method: "GET" })).json()) as { richmenus?: { richMenuId: string; name: string }[] };
+  const created = (await (
+    await api("https://api.line.me/v2/bot/richmenu", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ size: { width: W, height: H }, selected: true, name: MENU_NAME, chatBarText: "常用", areas }) })
+  ).json()) as { richMenuId: string };
+  await api(`https://api-data.line.me/v2/bot/richmenu/${created.richMenuId}/content`, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: bytes });
+  await api(`https://api.line.me/v2/bot/user/all/richmenu/${created.richMenuId}`, { method: "POST" });
+  for (const m of list.richmenus ?? []) if (m.name === MENU_NAME && m.richMenuId !== created.richMenuId) await api(`https://api.line.me/v2/bot/richmenu/${m.richMenuId}`, { method: "DELETE" }).catch(() => null);
+  return { id: created.richMenuId };
 }

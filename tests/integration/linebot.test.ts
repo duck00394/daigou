@@ -414,3 +414,53 @@ describe("LINE 記帳機器人：已付款未到貨", () => {
     expect(first(await send("U1", "已付款未到貨")).text).toBe("沒有已付款、還沒到貨的。");
   });
 });
+
+describe("LINE 記帳機器人：系列／代購／角色 各1／總共", () => {
+  it("截圖的寫法都看得懂；少打字的角色會給選", async () => {
+    await bindAs("U1", jing);
+    const cat = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const n of ["醫生師傅", "醫生兔兔", "護士烏薩奇", "護士栗子", "護士師傅", "哥布林病毒組"]) await createProduct(t, actor, { name: n, categoryIds: [c] });
+      return c;
+    });
+    for (const [i, txt] of [
+      "診所\n小芷\n醫生師傅+醫生兔兔+護士烏薩奇+護士栗子+護士師傅+哥布林病毒組 各1\n總共$3453",
+      "小芷\n診所\n醫生師傅1醫生兔兔1護士烏薩奇1護士栗子1護士師傅1哥布林病毒組1\n總共$3453",
+      "診所\n小芷\n醫生師傅*1醫生兔兔*1護士烏薩奇*1護士栗子*1護士師傅*1哥布林病毒組*1\n已轉$3453",
+    ].entries()) {
+      const r = first(await send("U1", txt));
+      expect(r.text).toContain("記好了：診所");
+      expect(r.text).toContain("醫生師傅、醫生兔兔、護士烏薩奇、護士栗子、護士師傅、哥布林病毒組");
+      expect(r.text).toContain(i === 2 ? "已轉 3,453" : "應付 3,453");
+    }
+    const v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v.rows.map((x) => x.agent)).toEqual(["小芷", "小芷", "小芷"]);
+    // 少打字：列出來給選，不直接新建
+    const a = first(await send("U1", "診所\n小芷\n師傅兔兔*1"));
+    expect(a.quick!.map((q) => q.label).join()).not.toContain("全部新建");
+  });
+});
+
+describe("LINE 記帳機器人：常用問法", () => {
+  it("還欠多少、待出貨、未確認、在路上、剩多少；每則最後都附常用按鈕", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      await createProduct(t, actor, { name: "ANA吉伊 吊娃", categoryIds: [c], estCostTwd: 600, salePriceTwd: 800 });
+    });
+    first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃*3 已轉1000"));
+    first(await send("U1", "賣 ANA吉伊吊娃 *1 $800 koca"));
+    const due = first(await send("U1", "還欠多少"));
+    expect(due.text).toContain("ANA｜星願日本代購：還要轉 800");
+    expect(first(await send("U1", "欠誰錢？")).text).toContain("還要轉 800");
+    expect(first(await send("U1", "ANA 還沒付")).text).toContain("還要轉 800");
+    expect(first(await send("U1", "星願 還欠多少")).text).toContain("星願日本代購：還要轉 800");
+    expect(first(await send("U1", "待出貨")).text).toContain("ANA｜吉伊 吊娃：1 隻");
+    expect(first(await send("U1", "誰還沒寄")).text).toContain("待出貨");
+    expect(first(await send("U1", "在路上")).text).toContain("沒到 3 隻");
+    expect(first(await send("U1", "未確認有哪些")).text).toContain("沒有未確認");
+    expect(first(await send("U1", "ANA 剩多少")).text).toContain("【ANA】庫存 2");
+    expect(first(await send("U1", "要退多少")).text).toBe("沒有代購要退錢。");
+    expect(due.quick!.map((q) => q.label)).toContain("已付款未到貨");
+  });
+});

@@ -39,13 +39,14 @@ function findProduct(ps: SeriesProduct[], text: string): Hit {
   const contains = ps.filter((p) => p.keys.some((x) => k.length >= 2 && (x.includes(k) || k.includes(x))));
   if (contains.length === 1) return { status: "exact", product: contains[0], candidates: contains };
   if (contains.length > 1) return { status: "ambiguous", product: null, candidates: contains };
+  // 少打字、順序不同：「醫生兔兔」→「醫生&護士 兔兔醫生 吊娃」；列出來給人選（不自動猜）
+  const loose = ps.filter((p) => k.length >= 2 && p.keys.some((x) => subseq(k, x) || [...k].every((ch) => x.includes(ch))));
   const near = ps
     .map((p) => ({ p, s: Math.max(...p.keys.map((x) => similarity(x, k))) }))
     .filter((x) => x.s >= 0.5)
     .sort((a, b) => b.s - a.s)
-    .map((x) => x.p)
-    .slice(0, 5);
-  return { status: "none", product: null, candidates: near };
+    .map((x) => x.p);
+  return { status: "none", product: null, candidates: [...new Map([...loose, ...near].map((p) => [p.id, p])).values()].slice(0, 8) };
 }
 
 export type ResolvedItem = {

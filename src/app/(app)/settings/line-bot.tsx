@@ -2,7 +2,7 @@
 // 設定 → LINE 記帳機器人：產生綁定碼，在機器人聊天室傳「綁定 123456」
 import { useState } from "react";
 import { Button, useRun } from "@/components/client";
-import { createBindCodeAction, unbindLineAction } from "@/actions/linebot";
+import { createBindCodeAction, setupRichMenuAction, unbindLineAction } from "@/actions/linebot";
 
 export function LineBotBind({ meName, bindings, configured }: { meName: string | null; bindings: { lineUserId: string; name: string }[]; configured: boolean }) {
   const { run, pending } = useRun();
@@ -21,6 +21,12 @@ export function LineBotBind({ meName, bindings, configured }: { meName: string |
             </li>
           ))}
         </ul>
+      )}
+      {configured && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-line-2 pt-2">
+          <Button loading={pending} onClick={() => run(() => setupRichMenuAction(), { success: "聊天室下方選單設定好了，重新打開機器人聊天室就看得到" })}>設定聊天室下方選單</Button>
+          <span className="text-[12.5px] text-mute">六個按鈕：庫存、總結、還欠多少、已付未到、待出貨、說明（按一次就好，再按會換成新的）</span>
+        </div>
       )}
       {code ? (
         <div className="rounded-lg bg-ai-soft px-3 py-2">
