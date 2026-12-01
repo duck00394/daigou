@@ -5,7 +5,7 @@ import { randomInt, randomBytes, createHmac, timingSafeEqual } from "node:crypto
 import { BizError, type Tx } from "@/server/db";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
-import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, type Status, type CommitLine, type ResolvedLine } from "./ledger";
+import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, type Status, type CommitLine, type ResolvedLine } from "./ledger";
 import { addProductAlias, saveCategory, listCustomCategoryTypes } from "./catalog";
 import { categoryType } from "@/lib/labels";
 import { seriesProfit } from "./preorder";
@@ -182,7 +182,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 }
 
 // ── 等使用者選的 ──
-type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
+type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null };
@@ -213,6 +213,8 @@ export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<
     // 跟代購對完：「YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便」（上面可以加一行系列）
     const pf = await tryProfit(t, owner, text, appUrl);
     if (pf) return pf;
+    const sd = await trySeriesDone(t, ev, owner, text, appUrl);
+    if (sd) return sd;
     const st = await trySettle(t, ev, owner, text, rules, appUrl);
     if (st) return st;
     // 直接說哪幾隻賣掉／上架：「鎌倉\n大佛兔兔*2+繡球花兔兔*1 koca賣出」
@@ -265,10 +267,18 @@ function help(name: string, r: LedgerRules = DEFAULT_RULES): BotMessage {
       `${r.koca[0]}＝KOCA 上架、${r.myship[0]}＝賣貨便上架、${r.sold[0]}＝已賣掉`,
       "同一個系列可以不寫第一行，會記在上一次的系列",
       "",
+      "一塊一塊寫：代購一行、系列一行，下面「品項 792/只 吉伊*1+兔兔*2」",
+      "",
       `沒買到：QQ 醫生師傅${r.cut[0]}（*2＝砍兩隻）`,
+      "對完代購：YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便",
+      "付錢：星願 ANA 已付清3165 尾款65賣貨便",
       `代購退錢：QQ ${r.refund[0]}500`,
+      "整個系列：寶寶一番賞 已全部到貨 付款完成",
+      "",
+      "賣出：賣 鎌倉吉伊大佛 *1 $900 koca（也可以：koca上架、賣貨便上架、下架）",
       "",
       "查庫存：庫存／ANA 庫存／醫生兔兔 庫存",
+      "賺多少：鎌倉 成本&賺多少",
       "總結：總結／鎌倉 總結（賣多少、賺多少、在路上、付錢了沒）",
     ].join("\n"),
     quick: [{ label: "庫存", text: "庫存" }],
@@ -279,12 +289,16 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
   const [kind, a, b] = data.split("|");
   if (kind === "undo") {
     const key = `linebot:undo:${a}`;
-    const u = await getJson<{ kind?: "cut" | "refund" | "settle" | "mark"; snaps?: Parameters<typeof unmarkLedger>[3]; settles?: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[] }[]; batchIds: string[]; orderIds: string[]; done?: { batchItemId: string; qty: number }[]; parts?: { batchId: string; amount: number }[]; lineUserId: string; owner: string }>(t, key);
+    const u = await getJson<{ kind?: "cut" | "refund" | "settle" | "mark" | "series"; series?: Parameters<typeof undoSeriesDone>[2]; snaps?: Parameters<typeof unmarkLedger>[3]; settles?: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }[]; batchIds: string[]; orderIds: string[]; done?: { batchItemId: string; qty: number }[]; parts?: { batchId: string; amount: number }[]; lineUserId: string; owner: string }>(t, key);
     if (!u || u.lineUserId !== ev.lineUserId) return [{ text: "這筆已經復原過，或找不到了。" }];
     await del(t, key);
     if (u.kind === "cut") {
       await uncutLedger(t, BOT, u.done ?? []);
       return [{ text: "復原了，剛剛砍掉的加回來了（算有買到）。" }];
+    }
+    if (u.kind === "series") {
+      await undoSeriesDone(t, BOT, u.series!);
+      return [{ text: "復原了，剛剛記的到貨、付款都改回去了。" }];
     }
     if (u.kind === "mark") {
       await unmarkLedger(t, BOT, owner, u.snaps ?? []);
@@ -390,7 +404,10 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
     } else {
       const last = await getJson<{ catId: string }>(t, `linebot:lastcat:${ev.lineUserId}`);
       const lastCat = last ? cats.find((c) => c.id === last.catId) : null;
-      if (lastCat) p.catId = lastCat.id;
+      if (lastCat) {
+        p.catId = lastCat.id;
+        p.fromLast = true;
+      }
       else {
         await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
         const mine = (await myCats(t, owner)).slice(0, 12);
@@ -420,7 +437,10 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
     } else {
       const last = await getJson<{ catId: string }>(t, `linebot:lastcat:${ev.lineUserId}`);
       const lastCat = last ? cats.find((c) => c.id === last.catId) : null;
-      if (lastCat) p.catId = lastCat.id;
+      if (lastCat) {
+        p.catId = lastCat.id;
+        p.fromLast = true;
+      }
       else {
         await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
         const mine = (await myCats(t, owner)).slice(0, 12);
@@ -434,13 +454,20 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
   const pv = await previewLedger(t, { categoryId: catId, text: p.text, seriesFirst: p.seriesFirst });
   if (!pv.lines.length) {
     await del(t, `linebot:pending:${ev.lineUserId}`);
-    const h = help("", await getLedgerRules(t));
-    return [{ ...h, text: `看不懂要記什麼。\n\n${h.text}` }];
+    return [await smartHelp(t, owner, p.text)];
   }
   const bad = pv.lines.find((l) => l.noAgent);
   if (bad) {
     await del(t, `linebot:pending:${ev.lineUserId}`);
     return [{ text: `沒有記：「${bad.agent.replace(/[\d*]+$/, "")}」是角色，最前面要先寫跟誰買（代購名稱）。\n例：QQ ${bad.raw}` }];
+  }
+  // 沒寫系列（用上一次的）又全部都對不到、或打的是系列名稱：多半不是在記採購，不要問要不要新建
+  const allItems = pv.lines.flatMap((l) => l.items);
+  const cats0 = await activeCats(t);
+  const looksSeries = allItems.some((it) => it.status !== "exact" && cats0.some((c) => normalizeKey(c.name) === normalizeKey(it.text)));
+  if (!Object.keys(p.picks).length && !p.allNew && (looksSeries || (p.fromLast && allItems.length > 0 && allItems.every((it) => it.status !== "exact")))) {
+    await del(t, `linebot:pending:${ev.lineUserId}`);
+    return [await smartHelp(t, owner, p.text)];
   }
   // 對不到的：有像的、好幾個的一次問一個；完全沒有像的一起問「全部新建嗎」
   const plain: string[] = [];
@@ -714,70 +741,112 @@ async function refund(t: Tx, ev: BotEvent, owner: string, agent: string, amount:
 
 // ── 跟代購對完：砍沒買到的、其餘匯款、留一點走賣貨便 ──
 const REST = /(其餘|其他|其它|剩下|剩餘|剩的)(的)?(都)?(已|有)?(匯款|轉帳|付款|匯|轉|付)/;
-const RESERVE = /留\s*([\d,]+)\s*元?\s*(賣貨便|運費)?/;
+const RESERVE = /(?:留|尾款|剩)\s*([\d,]+)\s*元?\s*(?:走|用)?\s*(賣貨便|運費)?/;
+// 「已付清」「付清3165」「結清」：付清（有寫金額就付那個金額）
+const PAYALL = /(已付清|已經付清|付清|已結清|結清)\s*([\d,]+)?\s*元?/;
+const PAYNUM = /(?:已|有)?(?:匯款?|轉帳?|付款?|付了|轉了|匯了)\s*([\d,]+)\s*元?/;
 const ALLCUT = /(全部砍掉|全部砍|全砍|都砍了|都砍)/;
 
 async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules: LedgerRules, appUrl: string): Promise<BotMessage[] | null> {
   const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   if (!lines.length || lines.length > 8) return null;
-  const isSettle = (l: string) => REST.test(l) || RESERVE.test(l) || ALLCUT.test(l);
+  const mine = await myCats(t, owner);
   let catId: string | null = null;
   let body = lines;
   if (lines.length >= 2) {
-    const h = matchCats(await myCats(t, owner), lines[0]);
+    const h = matchCats(mine, lines[0]);
     if (h.length === 1) {
       catId = h[0].id;
       body = lines.slice(1);
     }
   }
-  if (!body.length || !body.every(isSettle)) return null;
   const CUTX = new RegExp(`(${ALLCUT.source.slice(1, -1)}|${alt(rules.cut)})`);
-  const settles: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[] }[] = [];
-  const cards: { agent: string; body: Record<string, unknown>[] }[] = [];
-  const texts: string[] = [];
-  let cat: string | null = catId;
-  for (const [i, line] of body.entries()) {
-    const agent = line.split(/[\s，,]+/)[0];
-    const clauses = line.slice(agent.length).split(/[，,。；;]/);
-    const cuts: { text: string; qty: number | null }[] = [];
-    let payRest = false;
-    let payAmount: number | null = null;
-    let reserve = 0;
-    let note: string | null = null;
-    const skipped: string[] = [];
-    for (let c of clauses) {
-      c = c.trim();
-      if (!c) continue;
+  // 先把每一行拆好：代購、系列（同一行寫在代購前後都可以）、砍哪些、付多少、尾款
+  type Plan = { agent: string; catId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; note: string | null; confirm: boolean; skipped: string[] };
+  const plans: Plan[] = [];
+  for (const line of body) {
+    const words = line.split(/[\s，,。；;]+/).filter(Boolean);
+    if (words.length < 2) return null;
+    let agent = words[0];
+    let lineCat = catId;
+    let rest = words.slice(1);
+    // 「星願 ANA 已付清…」「ANA 星願 已付清…」：哪一個是系列
+    if (!lineCat) {
+      const h1 = matchCats(mine, words[1]);
+      const h0 = matchCats(mine, words[0]);
+      if (h1.length === 1 && !h0.length) {
+        lineCat = h1[0].id;
+        rest = words.slice(2);
+      } else if (h0.length === 1 && !h1.length && words.length >= 3) {
+        lineCat = h0[0].id;
+        agent = words[1];
+        rest = words.slice(2);
+      }
+    }
+    const plan: Plan = { agent, catId: lineCat, cuts: [], payRest: false, payAmount: null, reserve: 0, note: null, confirm: false, skipped: [] };
+    let pend: string[] = [];
+    let hasKey = false;
+    for (let c of rest) {
       const r = RESERVE.exec(c);
       if (r) {
-        reserve += Number(r[1].replace(/,/g, ""));
-        note = r[2] ?? "賣貨便";
+        plan.reserve += Number(r[1].replace(/,/g, ""));
+        plan.note = r[2] ?? "賣貨便";
+        hasKey = true;
         c = c.replace(RESERVE, "").trim();
         if (!c) continue;
       }
-      if (REST.test(c)) {
-        payRest = true;
+      const pa = PAYALL.exec(c);
+      if (pa) {
+        if (pa[2]) plan.payAmount = Number(pa[2].replace(/,/g, ""));
+        else plan.payRest = true;
+        plan.confirm = true;
+        hasKey = true;
         continue;
       }
-      const pm = /(?:已|有)?(?:匯款?|轉帳?|付款?)\s*([\d,]+)/.exec(c);
+      if (REST.test(c)) {
+        plan.payRest = true;
+        plan.confirm = true;
+        hasKey = true;
+        continue;
+      }
+      const pm = PAYNUM.exec(c);
       if (pm) {
-        payAmount = Number(pm[1].replace(/,/g, ""));
+        plan.payAmount = Number(pm[1].replace(/,/g, ""));
+        hasKey = true;
         continue;
       }
       if (CUTX.test(c)) {
-        for (const seg of c.replace(CUTX, " ").split(/[+＋、]/)) {
+        for (const seg of [...pend, ...c.replace(CUTX, " ").split(/[+＋、]/)]) {
           const x = seg.trim();
           if (!x) continue;
           const m = /^(.+?)\s*\*\s*(\d+)$/.exec(x);
-          cuts.push(m ? { text: m[1], qty: Number(m[2]) } : { text: x, qty: null });
+          plan.cuts.push(m ? { text: m[1], qty: Number(m[2]) } : { text: x, qty: null });
+        }
+        pend = [];
+        if (ALLCUT.test(c)) {
+          plan.confirm = true;
+          hasKey = true;
         }
         continue;
       }
-      skipped.push(c);
+      pend.push(c);
     }
-    const r = await settleLedger(t, BOT, { owner, agent, categoryId: catId, cuts, payRest, payAmount, reserve, reserveNote: note, idemKey: `${ev.eventId}:${i}` });
+    // 只有砍單（沒買到）交給「沒買到」；寫了角色又寫已轉的是新的採購，不是對帳
+    if (!hasKey) return null;
+    if (pend.length && !plan.cuts.length && plan.payAmount != null && !plan.payRest) return null;
+    plan.skipped = pend;
+    plans.push(plan);
+  }
+  if (!plans.length) return null;
+  const settles: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }[] = [];
+  const cards: { agent: string; body: Record<string, unknown>[] }[] = [];
+  const texts: string[] = [];
+  let cat: string | null = catId;
+  for (const [i, plan] of plans.entries()) {
+    const { agent, cuts, payRest, payAmount, reserve, note, skipped } = plan;
+    const r = await settleLedger(t, BOT, { owner, agent, categoryId: plan.catId, cuts, payRest, payAmount, reserve, reserveNote: note, confirm: plan.confirm, idemKey: `${ev.eventId}:${i}` });
     cat = cat ?? r.categoryId;
-    settles.push({ done: r.done.map((d) => ({ batchItemId: d.batchItemId, qty: d.qty })), payIds: r.payIds, confirmed: r.confirmed });
+    settles.push({ done: r.done.map((d) => ({ batchItemId: d.batchItemId, qty: d.qty })), payIds: r.payIds, confirmed: r.confirmed, costIds: r.costIds });
     const m = r.money;
     // 已買到／未買到／應付、已轉帳／應付賣貨便（或還要轉、代購要退、付清）
     const b: Record<string, unknown>[] = [tx_("已買到", { size: "xs", color: MUTE, weight: "bold" })];
@@ -1067,4 +1136,99 @@ async function summary0(t: Tx, owner: string, q: string, appUrl: string): Promis
   const text = `總結：賣出 ${S((x) => x.soldQty)} 隻、賺 ${nt(S((x) => x.earned))}；在路上 一定到 ${S((x) => x.sure)}・未確認 ${S((x) => x.unsure)}；還要轉 ${nt(due)}${owed ? `；代購要退 ${nt(owed)}` : ""}`;
   body.push(tx_("點系列名稱看那個系列的總結", { size: "xxs", color: MUTE, margin: "lg" }));
   return [{ text, flex: bubble("總結", `全部系列（${list.length} 個）`, body, undefined, "giga") }];
+}
+
+// ── 整個系列：「寶寶一番賞已全部到貨 付款完成」 ──
+const PAIDALL = /(付款完成|已付清|付清|已結清|結清|錢付完|都付了|已付款|付完)/;
+
+async function trySeriesDone(t: Tx, ev: BotEvent, owner: string, text: string, appUrl: string): Promise<BotMessage[] | null> {
+  const line = text.trim();
+  if (/\n/.test(line)) return null;
+  const arrived = /(全部|都|全)\s*(到貨|到齊|到了|收到)|到齊|全部到/.test(line) || /已到貨/.test(line);
+  const paid = PAIDALL.test(line);
+  if (!arrived && !paid) return null;
+  const k = line.search(/(已經|已|全部|都|全)?\s*(到貨|到齊|到了|收到|付款完成|已付清|付清|已結清|結清|錢付完|都付了|已付款|付完)/);
+  const q = line.slice(0, k).replace(/(已經|已|都|全部|全|的)+\s*$/, "").trim();
+  if (!q) return null;
+  const mine = await myCats(t, owner);
+  // 前面是「代購 系列」的交給對帳；只認整句前面就是系列名稱（或系列名稱的一部分）的
+  const kq = normalizeKey(q);
+  const hit = matchCats(mine, q).filter((c) => normalizeKey(c.name).includes(kq));
+  if (hit.length !== 1) return null;
+  const c = hit[0];
+  const r = await seriesDone(t, BOT, { owner, categoryId: c.id, arrived, paid, idemKey: ev.eventId });
+  const key = randomBytes(6).toString("hex");
+  await putJson(t, `linebot:undo:${key}`, { kind: "series", batchIds: [], orderIds: [], series: { payIds: r.payIds, received: r.received, confirmed: r.confirmed }, lineUserId: ev.lineUserId, owner });
+  const m = r.money;
+  const b: Record<string, unknown>[] = [];
+  if (arrived) b.push(pair("到貨（收進庫存）", `${r.receivedQty} 隻`, { weight: "bold" }, { weight: "bold" }), ...(r.receivedQty ? [] : [tx_("（本來就都收到了）", { size: "xs", color: MUTE })]));
+  if (paid) {
+    if (arrived) b.push(sep());
+    b.push(tx_("這次付款", { size: "xs", color: MUTE, weight: "bold" }));
+    for (const x of r.paidTo) b.push(pair(x.agent, `NT$ ${nt(x.amount)}`));
+    if (!r.paidTo.length) b.push(tx_("（本來就付清了）", { size: "xs", color: MUTE }));
+  }
+  b.push(sep("lg"));
+  b.push(pair("應付", `NT$ ${nt(m.total)}`, { weight: "bold" }, { weight: "bold" }));
+  b.push(pair("已轉帳", `NT$ ${nt(m.paid)}`));
+  if (m.owed > 0) b.push(pair("代購要退你", `NT$ ${nt(m.owed)}`, { weight: "bold" }, { weight: "bold", color: WARN }));
+  else if (m.due > 0) b.push(pair("還要轉", `NT$ ${nt(m.due)}`, { weight: "bold" }, { weight: "bold", color: ROSE }));
+  else b.push(pair("付清", "", { weight: "bold", color: GOOD }));
+  const head = arrived && paid ? "到貨、付清" : arrived ? "全部到貨" : "付款完成";
+  const text2 = `${c.name}：${arrived ? `到貨 ${r.receivedQty} 隻` : ""}${arrived && paid ? "、" : ""}${paid ? `付款 ${nt(r.paidTo.reduce((a, x) => a + x.amount, 0))}` : ""}；應付 ${nt(m.total)}、已轉帳 ${nt(m.paid)}${m.due > 0 ? `、還要轉 ${nt(m.due)}` : m.owed > 0 ? `、代購要退 ${nt(m.owed)}` : "、付清"}`;
+  const sb = await seriesBlock(t, owner, c);
+  return [
+    { text: text2, flex: bubble(head, c.name, b, [linkBtn("復原", { type: "postback", data: `undo|${key}`, displayText: "復原" }), linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/ledger?cat=${c.id}` })]) },
+    { text: sb.text, flex: sb.card },
+  ];
+}
+
+// ── 看不懂的時候：從打的字猜想做什麼，用你自己的系列、代購、角色名稱給例子 ──
+async function smartHelp(t: Tx, owner: string, text: string): Promise<BotMessage> {
+  const r = await getLedgerRules(t);
+  const mine = await myCats(t, owner);
+  const words = text.split(/[\s，,、+＋\n。；;]+/).filter(Boolean);
+  // 打的字裡有沒有系列、代購、角色
+  let cat: Cat | null = null;
+  for (const w of [text.split(/\n/)[0], ...words]) {
+    const h = matchCats(mine, w).filter((c) => normalizeKey(c.name).includes(normalizeKey(w)) || normalizeKey(w).includes(normalizeKey(c.name)));
+    if (h.length === 1) {
+      cat = h[0];
+      break;
+    }
+  }
+  const bs = await t.purchaseBatch.findMany({ where: { orderedById: owner, status: { not: "CANCELLED" }, ...(cat ? { categoryId: cat.id } : {}) }, orderBy: { createdAt: "desc" }, take: 50, select: { categoryId: true, supplier: true, supplierRef: { select: { name: true } }, items: { take: 3, select: { product: { select: { name: true } } } } } });
+  const agents = [...new Set(bs.map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter(Boolean))];
+  const agent = agents.find((a) => words.some((w) => normalizeKey(w) === normalizeKey(a))) ?? agents[0] ?? "QQ";
+  if (!cat && bs[0]?.categoryId) cat = mine.find((c) => c.id === bs[0].categoryId) ?? null;
+  const series = cat?.name ?? "鎌倉";
+  const short = series.length > 6 ? series.split(/\s+/).pop()!.slice(0, 4) : series;
+  const prod = bs.flatMap((b) => b.items.map((i) => i.product.name)).find(Boolean);
+  const ch = prod ? shortName(prod, series).replace(/\s+/g, "") : "吉伊";
+  const T = {
+    pay: { name: "付錢給代購", ex: [`${agent} ${series} 已付清3165 尾款65賣貨便`, `${agent} ${series} ${r.paid[0]}1000`, `${series} 付款完成（整個系列都付清）`] },
+    cut: { name: "沒買到、砍單", ex: [`${agent} ${ch}${r.cut[0]}`, `${series}\n${agent} ${ch}全砍，其餘已匯款，留20賣貨便`] },
+    sell: { name: "賣出、上架", ex: [`賣 ${short}${ch} *1 $900 koca`, `${short}\n${ch}*1 賣貨便上架`, `${short}\n${ch}*1 下架`] },
+    arrive: { name: "到貨", ex: [`${series} 已全部到貨`] },
+    refund: { name: "代購退錢", ex: [`${agent} ${r.refund[0]}500`] },
+    stock: { name: "查庫存", ex: [`${short} 庫存`, "庫存"] },
+    profit: { name: "查賺多少", ex: [`${short} 成本&賺多少`] },
+    sum: { name: "總結", ex: [`${short} 總結`, "總結"] },
+    buy: { name: "記新的採購", ex: [`${series}\n${agent} ${ch}*2 ${r.paid[0]}1500 20${r.ship[0]}`, `${series}\n${agent}\n品項 792/只 ${ch}*1+角色*2`] },
+  } as const;
+  type K = keyof typeof T;
+  const hit: K[] = [];
+  const has = (re: RegExp) => re.test(text);
+  if (has(/付|轉|匯|清|尾款|款/)) hit.push("pay");
+  if (has(new RegExp(`砍|${alt(r.cut)}`))) hit.push("cut");
+  if (has(/賣(?!貨便)|koca|上架|下架|售/i)) hit.push("sell");
+  if (has(/到貨|到齊|收到|到了/)) hit.push("arrive");
+  if (has(/退/)) hit.push("refund");
+  if (has(/庫存|剩/)) hit.push("stock");
+  if (has(/賺|成本|利潤/)) hit.push("profit");
+  if (has(/總結|總覽|結算/)) hit.push("sum");
+  const show: K[] = hit.length ? hit : ["buy", "pay", "sell", "stock", "sum"];
+  const lines = [`看不懂「${cut(text.replace(/\n/g, " "), 30)}」的意思，沒有記。`, hit.length ? "你可能是要這樣寫：" : "可以參考這些寫法："];
+  for (const k of show) lines.push("", `【${T[k].name}】`, ...T[k].ex);
+  return { text: lines.join("\n"), quick: [{ label: `${cut(short, 8)} 庫存`, text: `${short} 庫存` }, { label: `${cut(short, 8)} 總結`, text: `${short} 總結` }, { label: "全部寫法", text: "說明" }] };
 }

@@ -611,7 +611,7 @@ export async function unrefundLedger(t: Tx, actor: Actor, parts: { batchId: stri
 export async function settleLedger(
   t: Tx,
   actor: Actor,
-  input: { owner: string | null; agent: string; categoryId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; reserveNote: string | null; idemKey: string },
+  input: { owner: string | null; agent: string; categoryId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; reserveNote: string | null; confirm?: boolean; idemKey: string },
 ) {
   // 改之前每一項「對單買到幾件」：復原時改回去
   const ak0 = normalizeKey(input.agent);
@@ -635,7 +635,7 @@ export async function settleLedger(
   const confirmed = snapItems.map((i) => ({ id: i.id, from: i.confirmedQty }));
   for (const i of await t.purchaseBatchItem.findMany({ where: { batchId: { in: ids } }, select: { id: true, qty: true, cancelledQty: true, confirmedQty: true } })) {
     const want = Math.max(0, i.qty - i.cancelledQty);
-    if (i.confirmedQty < want) await t.purchaseBatchItem.update({ where: { id: i.id }, data: { confirmedQty: want } });
+    if ((input.confirm ?? true) && i.confirmedQty < want) await t.purchaseBatchItem.update({ where: { id: i.id }, data: { confirmedQty: want } });
   }
   const before = await agentMoney(t, ids);
   const payIds: string[] = [];
@@ -657,15 +657,27 @@ export async function settleLedger(
     const b = bs.find((x) => x.id === ids[ids.length - 1]);
     if (b) await t.purchaseBatch.update({ where: { id: b.id }, data: { notes: [b.notes, `留 ${input.reserve} 走${input.reserveNote}`].filter(Boolean).join("\n") } });
   }
+  // 「已付清3165 尾款65賣貨便」：付完以後還要再付 65 走賣貨便 → 不夠的記成賣貨便運費
+  const costIds: string[] = [];
+  if (input.reserve > 0 && input.payAmount != null) {
+    const mid = await agentMoney(t, ids);
+    const extra = input.reserve - mid.due;
+    if (extra > 0) {
+      const c = await addBatchCost(t, actor, { batchId: ids[ids.length - 1], kind: "TW_DOMESTIC_SHIPPING", currency: "TWD", amount: extra, method: "BY_QTY", note: input.reserveNote ?? "賣貨便" });
+      costIds.push((c as { id: string }).id);
+    }
+  }
   const after = await agentMoney(t, ids);
   // 已買到（砍完剩下的）
   const items = await t.purchaseBatchItem.findMany({ where: { batchId: { in: ids } }, orderBy: { createdAt: "asc" }, select: { qty: true, cancelledQty: true, estUnitCost: true, actualUnitCost: true, product: { select: { name: true } } } });
   const bought = items.filter((i) => i.qty - i.cancelledQty > 0).map((i) => ({ name: i.product.name, qty: i.qty - i.cancelledQty, price: i.actualUnitCost ?? i.estUnitCost }));
-  return { done, bought, confirmed, paid: amount > 0 ? amount : 0, payIds, money: after, categoryId: bs[0].categoryId, agent: bs[0].supplierRef?.name ?? bs[0].supplier ?? input.agent };
+  return { done, bought, confirmed, costIds, paid: amount > 0 ? amount : 0, payIds, money: after, categoryId: bs[0].categoryId, agent: bs[0].supplierRef?.name ?? bs[0].supplier ?? input.agent };
 }
 
-export async function unsettleLedger(t: Tx, actor: Actor, input: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[] }) {
+export async function unsettleLedger(t: Tx, actor: Actor, input: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }) {
   const { voidSupplierPayment } = await import("./supplier-payments");
+  const { deleteBatchCost } = await import("./purchase");
+  for (const id of input.costIds ?? []) await deleteBatchCost(t, actor, id);
   for (const id of input.payIds) await voidSupplierPayment(t, actor, id, "採購帳復原");
   await uncutLedger(t, actor, input.done);
   // 改回原本對單的狀態（恢復砍單會把加回來的算買到，這裡一起改回去）
@@ -791,4 +803,59 @@ export async function unmarkLedger(t: Tx, actor: Actor, owner: string | null, sn
     for (const k of ["sold", "koca", "myship"] as const) if (now[k] > s[k]) await cut(k, now[k] - s[k]);
     for (const k of ["koca", "myship"] as const) if (now[k] < s[k]) await setStatus(t, actor, { owner, batchItemId: s.batchItemId, productId: s.productId, qty: s[k] - now[k], to: k, price: null, categoryId: s.categoryId });
   }
+}
+
+// ── 整個系列：全部到貨、付款完成 ──
+
+/**
+ * 「寶寶一番賞已全部到貨 付款完成」：這個人在這系列的每一團
+ * - arrived：還沒收到的全部收貨入庫
+ * - paid：每一團還要轉的都記一筆匯款；沒被砍的都算買到（一定到）
+ */
+export async function seriesDone(t: Tx, actor: Actor, input: { owner: string; categoryId: string; arrived: boolean; paid: boolean; idemKey: string }) {
+  const bs = await t.purchaseBatch.findMany({
+    where: { status: { not: "CANCELLED" }, orderedById: input.owner, categoryId: input.categoryId },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, supplier: true, supplierRef: { select: { name: true } }, items: { select: { id: true, qty: true, cancelledQty: true, confirmedQty: true } } },
+  });
+  if (!bs.length) throw new BizError("這個系列沒有你的採購");
+  const ids = bs.map((b) => b.id);
+  const confirmed = bs.flatMap((b) => b.items.map((i) => ({ id: i.id, from: i.confirmedQty })));
+  const payIds: string[] = [];
+  const paidTo: { agent: string; amount: number }[] = [];
+  const received: { batchId: string; recordId: string }[] = [];
+  let receivedQty = 0;
+  if (input.paid || input.arrived) {
+    // 付清或到貨：沒被砍的都算買到
+    for (const b of bs) for (const i of b.items) if (i.confirmedQty < i.qty - i.cancelledQty) await t.purchaseBatchItem.update({ where: { id: i.id }, data: { confirmedQty: i.qty - i.cancelledQty } });
+  }
+  if (input.paid) {
+    const pay = await batchPaySummary(t, ids);
+    for (const b of bs) {
+      const due = pay.get(b.id)?.dueTwd ?? 0;
+      if (due <= 0) continue;
+      const p = await addSupplierPayment(t, actor, { batchId: b.id, paidById: input.owner, paidAt: new Date(), amount: due, currency: "TWD", note: `${LEDGER_TAG}：付款完成`, dedupeKey: `seriesdone:${input.idemKey}:${b.id}` });
+      payIds.push(p.payment.id);
+      paidTo.push({ agent: b.supplierRef?.name ?? b.supplier ?? "代購", amount: due });
+    }
+  }
+  if (input.arrived) {
+    const { receiveAll } = await import("./receiving");
+    for (const b of bs) {
+      const key = `seriesdone:${input.idemKey}:${b.id}`;
+      const r = await receiveAll(t, actor, b.id, { receivedById: input.owner, dedupeKey: key });
+      receivedQty += r.received;
+      const rec = await t.receivingRecord.findUnique({ where: { dedupeKey: key }, select: { id: true } });
+      if (rec && r.received) received.push({ batchId: b.id, recordId: rec.id });
+    }
+  }
+  return { paidTo, payIds, received, receivedQty, confirmed, money: await agentMoney(t, ids) };
+}
+
+export async function undoSeriesDone(t: Tx, actor: Actor, input: { payIds: string[]; received: { batchId: string; recordId: string }[]; confirmed: { id: string; from: number }[] }) {
+  const { voidSupplierPayment } = await import("./supplier-payments");
+  const { undoReceiving } = await import("./receiving");
+  for (const r of input.received) await undoReceiving(t, actor, { batchId: r.batchId, recordId: r.recordId });
+  for (const id of input.payIds) await voidSupplierPayment(t, actor, id, "採購帳復原");
+  for (const c of input.confirmed) await t.purchaseBatchItem.update({ where: { id: c.id }, data: { confirmedQty: c.from } });
 }

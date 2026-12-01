@@ -293,3 +293,53 @@ describe("LINE 記帳機器人：總結", () => {
     expect(b.text).toContain("總結：賣出 1 隻、賺 174");
   });
 });
+
+describe("LINE 記帳機器人：截圖裡的兩句", () => {
+  it("星願 ANA 已付清3165 尾款65賣貨便；寶寶一番賞已全部到貨 付款完成", async () => {
+    await bindAs("U1", jing);
+    const ana = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      await createProduct(t, actor, { name: "ANA小桃 吊娃", categoryIds: [c], estCostTwd: 3165 });
+      return c;
+    });
+    const baby = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "寶寶一番賞" })).id;
+      await createProduct(t, actor, { name: "寶寶 吉伊", categoryIds: [c], estCostTwd: 500 });
+      return c;
+    });
+    first(await send("U1", "ANA\n星願 ANA小桃吊娃 已轉0"));
+    first(await send("U1", "寶寶一番賞\n飯鍋 寶寶吉伊*2 已轉300"));
+    first(await send("U1", "本舖 鎌倉店不存在也沒關係"));
+    // 1) 代購＋系列寫在同一行：付 3165，尾款 65 走賣貨便
+    const a = first(await send("U1", "星願 ANA 已付清3165 尾款65賣貨便"));
+    expect(a.text).toContain("應付 3,230\n已轉帳 3,165\n應付賣貨便 65");
+    let v = await tx((t) => ledgerView(t, { categoryId: ana, owner: jing }));
+    expect([v.rows[0].total, v.rows[0].paid]).toEqual([3230, 3165]);
+    // 2) 整個系列：全部到貨、付清
+    const b = await send("U1", "寶寶一番賞已全部到貨 付款完成");
+    expect(b![0].text).toBe("寶寶一番賞：到貨 2 隻、付款 700；應付 1,000、已轉帳 1,000、付清");
+    v = await tx((t) => ledgerView(t, { categoryId: baby, owner: jing }));
+    expect(v.chars[0]).toMatchObject({ onHand: 2, left: 2 });
+    // 復原
+    const undo = /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(b![0].flex))![1];
+    first(await tap("U1", undo));
+    v = await tx((t) => ledgerView(t, { categoryId: baby, owner: jing }));
+    expect([v.chars[0].onHand, v.rows[0].paid]).toEqual([0, 300]);
+    // 3) 沒寫系列、全部對不到：不會叫你新建
+    expect(first(await send("U1", "付款完成")).text).toContain("看不懂");
+    expect(await checkIntegrity(prisma)).toEqual([]);
+  });
+});
+
+describe("LINE 記帳機器人：看不懂時給相關的例子", () => {
+  it("用自己的系列、代購名稱，依打的字猜", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => saveCategory(t, actor, null, { name: "寶寶一番賞" }));
+    first(await send("U1", "寶寶一番賞\n飯鍋 寶寶吉伊*2 已轉300"));
+    first(await tap("U1", "pick|all|new"));
+    const r = first(await send("U1", "飯鍋 款項處理好了嗎"));
+    expect(r.text).toContain("看不懂");
+    expect(r.text).toContain("【付錢給代購】");
+    expect(r.text).toContain("飯鍋 寶寶一番賞 已付清");
+  });
+});
