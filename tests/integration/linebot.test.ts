@@ -464,3 +464,39 @@ describe("LINE 記帳機器人：常用問法", () => {
     expect(due.quick!.map((q) => q.label)).toContain("已付款未到貨");
   });
 });
+
+describe("LINE 記帳機器人：商品名稱前面都一樣（醫生&護士…）", () => {
+  it("醫生師傅、護士兔兔 對得到；護士師傅不會黏到下一個", async () => {
+    await bindAs("U1", jing);
+    const cat = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const ch of ["師傅", "兔兔", "吉伊", "栗子"]) for (const ty of ["醫生吊娃", "護士吊娃"]) await createProduct(t, actor, { name: `醫生&護士${ch} ${ty}`, categoryIds: [c] });
+      await createProduct(t, actor, { name: "醫生&護士哥布林(兩件套) 迷你吊飾", categoryIds: [c] });
+      return c;
+    });
+    const r = first(await send("U1", "診所\n小芷\n醫生師傅＋醫生烏薩奇＋護士栗子＋護士師傅 各1\n總共$2000"));
+    expect(r.text).toContain("記好了：診所");
+    expect(r.text).toContain("醫生&護士師傅 醫生吊娃、醫生&護士兔兔 醫生吊娃、醫生&護士栗子 護士吊娃、醫生&護士師傅 護士吊娃");
+    const v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v.rows[0].items.length).toBe(4);
+  });
+});
+
+describe("LINE 記帳機器人：已付款未到貨 合併、點進去看", () => {
+  it("同代購同系列合成一行；點了列出哪些角色", async () => {
+    await bindAs("U1", jing);
+    const c = await tx(async (t) => {
+      const id = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      await createProduct(t, actor, { name: "診所 師傅", categoryIds: [id], estCostTwd: 500 });
+      await createProduct(t, actor, { name: "診所 兔兔", categoryIds: [id], estCostTwd: 500 });
+      return id;
+    });
+    first(await send("U1", "診所\n吉伊卡哇官網 師傅*2 已轉1000"));
+    first(await send("U1", "診所\n吉伊卡哇官網 兔兔*1 已轉500"));
+    const r = first(await send("U1", "已付款未到貨"));
+    expect(r.text).toBe("已付款、還沒到貨：\n診所｜吉伊卡哇官網：沒到 3 隻、已付 1,500、付清");
+    const d = first(await tap("U1", `pna|${c}|吉伊卡哇官網`));
+    expect(d.text).toContain("診所 師傅 ×2");
+    expect(d.text).toContain("診所 兔兔 ×1");
+  });
+});

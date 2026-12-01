@@ -20,17 +20,57 @@ const channelOf = (s: string | null | undefined): Channel => (s === "賣貨便" 
 const LEDGER_TAG = "採購帳";
 const itemNote = (batchItemId: string) => `ledger:${batchItemId}`;
 
-type SeriesProduct = { id: string; name: string; estCostTwd: number | null; salePriceTwd: number | null; keys: string[] };
+type SeriesProduct = { id: string; name: string; estCostTwd: number | null; salePriceTwd: number | null; keys: string[]; bag: string };
 
 async function seriesProducts(t: Tx, categoryId: string): Promise<SeriesProduct[]> {
-  const ps = await t.product.findMany({ where: { archivedAt: null, categories: { some: { categoryId } } }, include: { aliases: true }, orderBy: { name: "asc" } });
-  return ps.map((p) => ({ id: p.id, name: p.name, estCostTwd: p.estCostTwd, salePriceTwd: p.salePriceTwd, keys: [normalizeKey(p.name), ...p.aliases.map((a) => a.normalized)].filter(Boolean) }));
+  const ps = await t.product.findMany({ where: { archivedAt: null, categories: { some: { categoryId } } }, include: { aliases: true, productType: { select: { name: true } } }, orderBy: { name: "asc" } });
+  // 這系列每個商品名稱前面都一樣的字（例：「醫生&護士」）：比對時拿掉，只看「師傅 醫生吊娃」這種有分別的部分
+  const names = ps.map((p) => normalizeKey(p.name));
+  let lcp = names[0] ?? "";
+  for (const n of names) while (lcp && !n.startsWith(lcp)) lcp = lcp.slice(0, -1);
+  if (ps.length < 3 || lcp.length < 2) lcp = "";
+  return ps.map((p) => {
+    const n = normalizeKey(p.name);
+    return {
+      id: p.id,
+      name: p.name,
+      estCostTwd: p.estCostTwd,
+      salePriceTwd: p.salePriceTwd,
+      keys: [n, ...p.aliases.map((a) => a.normalized)].filter(Boolean),
+      bag: (lcp && n.startsWith(lcp) ? n.slice(lcp.length) : n) + normalizeKey(p.productType?.name ?? ""),
+    };
+  });
 }
 
 type Hit = { status: "exact" | "ambiguous" | "none"; product: SeriesProduct | null; candidates: SeriesProduct[] };
 
-/** 一個字對到這系列的哪個商品：完全一樣 → 只有一個包含它的 → 很像的列出來讓人選 */
+/** 角色的不同叫法（吉伊卡哇）：對不到時換成別的叫法再試一次 */
+const NICK = [
+  ["兔兔", "烏薩奇", "烏薩其", "usagi"],
+  ["小八", "八千代", "hachiware"],
+  ["吉伊", "吉伊卡哇", "chiikawa"],
+  ["小桃", "桃桃", "飛鼠", "momonga"],
+  ["栗子", "栗子饅頭", "kurimanju"],
+  ["獅薩", "shisa"],
+];
+function nickVariants(text: string) {
+  const out = new Set<string>();
+  for (const g of NICK) for (const a of g) if (text.toLowerCase().includes(a)) for (const b of g) if (b !== a) out.add(text.toLowerCase().replace(a, b));
+  return [...out];
+}
+
 function findProduct(ps: SeriesProduct[], text: string): Hit {
+  const h = findProduct0(ps, text);
+  if (h.status === "exact") return h;
+  for (const v of nickVariants(text)) {
+    const x = findProduct0(ps, v);
+    if (x.status === "exact") return x;
+  }
+  return h;
+}
+
+/** 一個字對到這系列的哪個商品：完全一樣 → 只有一個包含它的 → 很像的列出來讓人選 */
+function findProduct0(ps: SeriesProduct[], text: string): Hit {
   const k = normalizeKey(text);
   if (!k) return { status: "none", product: null, candidates: [] };
   const exact = ps.filter((p) => p.keys.includes(k));
@@ -38,7 +78,12 @@ function findProduct(ps: SeriesProduct[], text: string): Hit {
   if (exact.length > 1) return { status: "ambiguous", product: null, candidates: exact };
   const contains = ps.filter((p) => p.keys.some((x) => k.length >= 2 && (x.includes(k) || k.includes(x))));
   if (contains.length === 1) return { status: "exact", product: contains[0], candidates: contains };
-  if (contains.length > 1) return { status: "ambiguous", product: null, candidates: contains };
+  // 「醫生師傅」→「醫生&護士師傅 醫生吊娃」：拿掉大家都有的前面幾個字後，打的字都有出現、而且只有一個
+  const bag = (list: SeriesProduct[]) => list.filter((p) => k.length >= 2 && [...k].every((ch) => p.bag.includes(ch)));
+  const inBag = bag(contains.length ? contains : ps);
+  if (inBag.length === 1) return { status: "exact", product: inBag[0], candidates: inBag };
+  if (contains.length > 1) return { status: "ambiguous", product: null, candidates: inBag.length ? inBag : contains };
+  if (inBag.length > 1) return { status: "ambiguous", product: null, candidates: inBag };
   // 少打字、順序不同：「醫生兔兔」→「醫生&護士 兔兔醫生 吊娃」；列出來給人選（不自動猜）
   const loose = ps.filter((p) => k.length >= 2 && p.keys.some((x) => subseq(k, x) || [...k].every((ch) => x.includes(ch))));
   const near = ps
@@ -132,7 +177,7 @@ function resolveItems(ps: SeriesProduct[], line: LedgerLine) {
     }
     if (!hit) {
       const h = findProduct(ps, it.text);
-      if (h.status === "ambiguous" && it.qty === 1 && it.price == null && !it.mark && h.candidates.length >= 2) {
+      if (h.status === "ambiguous" && it.qty === 1 && it.price == null && !it.mark && h.candidates.length >= 2 && normalizeKey(it.text).length <= 2) {
         // 只有前綴（醫生、護士）：記住，套到後面的角色
         prefix = it.text;
         continue;

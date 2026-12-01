@@ -81,10 +81,10 @@ describe("採購帳", () => {
   });
 
   it("沒建過的角色：照打的名字新建到這個系列", async () => {
-    const pv = await tx((t) => previewLedger(t, { categoryId: cat, text: "星願 醫生烏薩奇600 已轉600" }));
-    expect(pv.lines[0].items[0]).toMatchObject({ status: "new", productId: null, text: "醫生烏薩奇", price: 600 });
+    const pv = await tx((t) => previewLedger(t, { categoryId: cat, text: "星願 醫生海獺600 已轉600" }));
+    expect(pv.lines[0].items[0]).toMatchObject({ status: "new", productId: null, text: "醫生海獺", price: 600 });
     await tx((t) => commitLedger(t, actor, { categoryId: cat, owner: "op_a", lines: toCommit(pv.lines), idemKey: "ledger-test-0002" }));
-    const p = await prisma.product.findFirst({ where: { name: "醫生烏薩奇" }, include: { categories: true } });
+    const p = await prisma.product.findFirst({ where: { name: "醫生海獺" }, include: { categories: true } });
     expect(p?.categories.map((c) => c.categoryId)).toEqual([cat]);
   });
 });

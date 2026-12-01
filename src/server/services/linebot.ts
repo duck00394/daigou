@@ -379,6 +379,10 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     await undoLedger(t, BOT, { batchIds: u.batchIds, orderIds: u.orderIds });
     return [{ text: `復原了，剛剛記的 ${u.batchIds.length} 個代購都刪掉了。` }];
   }
+  if (kind === "pna") {
+    const c = await t.category.findUnique({ where: { id: a }, select: { id: true, name: true } });
+    return c ? [await notArrivedItems(t, owner, c, b ?? "", appUrl)] : [{ text: "找不到這個系列。" }];
+  }
   if (kind === "sum") {
     const c = await t.category.findUnique({ where: { id: a }, select: { id: true, name: true } });
     return c ? [(await seriesSummary(t, owner, c, appUrl)).msg] : [{ text: "找不到這個系列。" }];
@@ -1334,15 +1338,23 @@ async function paidNotArrived(t: Tx, owner: string, q: string, appUrl: string): 
   });
   const { batchPaySummary } = await import("./batch-ops");
   const pay = await batchPaySummary(t, bs.map((b) => b.id));
-  type Row = { cat: string; agent: string; waiting: number; paid: number; due: number };
-  const rows: Row[] = [];
+  type Row = { catId: string; cat: string; agent: string; waiting: number; paid: number; due: number };
+  // 同一個系列、同一個代購的好幾團合成一行
+  const byKey = new Map<string, Row>();
   for (const b of bs) {
     const waiting = b.items.reduce((a, i) => a + Math.max(0, i.qty - i.cancelledQty - i.receivingLines.reduce((s, l) => s + l.receivedQty, 0)), 0);
     const p = pay.get(b.id);
     if (!waiting || !p || p.paidTwd <= 0) continue;
     // 付清的、跟只付一部分的都列（只付一部分的寫還要轉多少）
-    rows.push({ cat: cats.find((c) => c.id === b.categoryId)?.name ?? "", agent: b.supplierRef?.name ?? b.supplier ?? "代購", waiting, paid: p.paidTwd, due: Math.max(0, p.dueTwd) });
+    const agent = b.supplierRef?.name ?? b.supplier ?? "代購";
+    const key = `${b.categoryId}|${agent}`;
+    const x = byKey.get(key) ?? { catId: b.categoryId ?? "", cat: cats.find((c) => c.id === b.categoryId)?.name ?? "", agent, waiting: 0, paid: 0, due: 0 };
+    x.waiting += waiting;
+    x.paid += p.paidTwd;
+    x.due += Math.max(0, p.dueTwd);
+    byKey.set(key, x);
   }
+  const rows: Row[] = [...byKey.values()];
   if (!rows.length) return { text: q ? `「${cats[0].name}」沒有已付款、還沒到貨的。` : "沒有已付款、還沒到貨的。" };
   // 同一個系列排在一起（系列照最近買的順序）
   const order = new Map(cats.map((c, i) => [c.name, i]));
@@ -1357,8 +1369,10 @@ async function paidNotArrived(t: Tx, owner: string, q: string, appUrl: string): 
       layout: "horizontal",
       spacing: "sm",
       ...zebra(i),
+      // 點這一行：看是哪些角色還沒到
+      action: { type: "postback", label: cut(r.agent, 20), data: `pna|${r.catId}|${r.agent}`.slice(0, 300), displayText: `${r.agent}（${r.cat}）哪些還沒到` },
       contents: [
-        { type: "box", layout: "vertical", flex: 6, contents: [tx_(r.agent, { size: "xs", wrap: false, weight: "bold" }), tx_(r.cat, { size: "xxs", color: MUTE, wrap: false })] },
+        { type: "box", layout: "vertical", flex: 6, contents: [tx_(r.agent, { size: "xs", wrap: false, weight: "bold", color: ROSE }), tx_(r.cat, { size: "xxs", color: MUTE, wrap: false })] },
         tx_(`${r.waiting} 隻`, { flex: 2, size: "xs", align: "end", wrap: false, weight: "bold" }),
         tx_(nt(r.paid), { flex: 3, size: "xs", align: "end", wrap: false }),
         tx_(r.due ? nt(r.due) : "付清", { flex: 3, size: "xs", align: "end", wrap: false, color: r.due ? ROSE : GOOD }),
@@ -1369,6 +1383,7 @@ async function paidNotArrived(t: Tx, owner: string, q: string, appUrl: string): 
   const tp = rows.reduce((a, r) => a + r.paid, 0);
   body.push(sep("lg"));
   body.push(pair(`合計 ${rows.length} 筆、沒到 ${tw} 隻`, `已付 NT$ ${nt(tp)}`, { weight: "bold" }, { weight: "bold" }));
+  body.push(tx_("點代購名稱看是哪些角色還沒到", { size: "xxs", color: MUTE, margin: "md" }));
   const text = `已付款、還沒到貨：\n${rows.map((r) => `${r.cat}｜${r.agent}：沒到 ${r.waiting} 隻、已付 ${nt(r.paid)}${r.due ? `、還要轉 ${nt(r.due)}` : "、付清"}`).join("\n")}`;
   return { text, flex: bubble("已付款、還沒到貨", q ? cats.map((c) => c.name).join("、") : "全部系列", body, [linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/inventory` })], "giga") };
 }
@@ -1390,7 +1405,7 @@ function seriesPart(text: string, re: RegExp) {
   return text.replace(re, " ").replace(tail, "").replace(/(的|還有|目前|現在|全部|錢|款項|款|了)/g, " ").replace(tail, "").trim();
 }
 
-type QRow = { main: string; sub?: string; cols: { text: string; color?: string; bold?: boolean }[] };
+type QRow = { main: string; sub?: string; data?: string; cols: { text: string; color?: string; bold?: boolean }[] };
 function listCard(eyebrow: string, title: string, heads: [string, number][], rows: QRow[], foot: Record<string, unknown>[], appUrl: string, path = "/ledger") {
   const body: Record<string, unknown>[] = [
     { type: "box", layout: "horizontal", spacing: "sm", ...headPad, contents: heads.map(([h, f], i) => tx_(h, { flex: f, size: "xxs", color: MUTE, align: i ? "end" : "start", wrap: false })) },
@@ -1402,8 +1417,9 @@ function listCard(eyebrow: string, title: string, heads: [string, number][], row
       layout: "horizontal",
       spacing: "sm",
       ...zebra(i),
+      ...(r.data ? { action: { type: "postback", label: cut(r.main, 20), data: r.data.slice(0, 300), displayText: `${r.main}${r.sub ? `（${r.sub}）` : ""} 哪些還沒到` } } : {}),
       contents: [
-        { type: "box", layout: "vertical", flex: heads[0][1], contents: [tx_(r.main, { size: "xs", wrap: false, weight: "bold" }), ...(r.sub ? [tx_(r.sub, { size: "xxs", color: MUTE, wrap: false })] : [])] },
+        { type: "box", layout: "vertical", flex: heads[0][1], contents: [tx_(r.main, { size: "xs", wrap: false, weight: "bold", ...(r.data ? { color: ROSE } : {}) }), ...(r.sub ? [tx_(r.sub, { size: "xxs", color: MUTE, wrap: false })] : [])] },
         ...r.cols.map((c, j) => tx_(c.text, { flex: heads[j + 1][1], size: "xs", align: "end", wrap: false, color: c.color ?? INK, weight: c.bold ? "bold" : "regular" })),
       ],
     }),
@@ -1422,12 +1438,12 @@ async function agentRows(t: Tx, owner: string, cats: Cat[]) {
   });
   const { batchPaySummary } = await import("./batch-ops");
   const pay = await batchPaySummary(t, bs.map((b) => b.id));
-  const map = new Map<string, { cat: string; agent: string; total: number; paid: number; waiting: number; unsure: number; order: number }>();
+  const map = new Map<string, { catId: string; cat: string; agent: string; total: number; paid: number; waiting: number; unsure: number; order: number }>();
   const order = new Map(cats.map((c, i) => [c.id, i]));
   for (const b of bs) {
     const agent = b.supplierRef?.name ?? b.supplier ?? "代購";
     const key = `${b.categoryId}|${agent}`;
-    const x = map.get(key) ?? { cat: cats.find((c) => c.id === b.categoryId)?.name ?? "", agent, total: 0, paid: 0, waiting: 0, unsure: 0, order: order.get(b.categoryId ?? "") ?? 0 };
+    const x = map.get(key) ?? { catId: b.categoryId ?? "", cat: cats.find((c) => c.id === b.categoryId)?.name ?? "", agent, total: 0, paid: 0, waiting: 0, unsure: 0, order: order.get(b.categoryId ?? "") ?? 0 };
     const p = pay.get(b.id);
     x.total += p?.totalTwd ?? 0;
     x.paid += p?.paidTwd ?? 0;
@@ -1494,7 +1510,7 @@ async function tryQuestion(t: Tx, owner: string, text: string, appUrl: string): 
           label,
           title,
           [["系列／代購", 6], [kind === "road" ? "沒到" : "未確認", 3], ["付款", 3]],
-          rows.map((r) => ({ main: r.agent, sub: r.cat, cols: [{ text: `${kind === "road" ? r.waiting : r.unsure} 隻`, bold: true, color: kind === "unsure" ? WARN : INK }, r.total - r.paid > 0 ? { text: `差 ${nt(r.total - r.paid)}`, color: ROSE } : { text: "付清", color: GOOD }] })),
+          rows.map((r) => ({ main: r.agent, sub: r.cat, data: `pna|${r.catId}|${r.agent}`, cols: [{ text: `${kind === "road" ? r.waiting : r.unsure} 隻`, bold: true, color: kind === "unsure" ? WARN : INK }, r.total - r.paid > 0 ? { text: `差 ${nt(r.total - r.paid)}`, color: ROSE } : { text: "付清", color: GOOD }] })),
           [pair(`合計 ${rows.length} 筆`, `${n} 隻`, { weight: "bold" }, { weight: "bold" }), ...(kind === "unsure" ? [tx_("對完代購可以傳：YUANS 其餘已匯款（沒砍的都算買到）", { size: "xxs", color: MUTE })] : [])],
           appUrl,
           kind === "road" ? "/inventory" : "/reconcile",
@@ -1545,4 +1561,44 @@ export async function setupRichMenu(token: string, imageUrl: string) {
   await api(`https://api.line.me/v2/bot/user/all/richmenu/${created.richMenuId}`, { method: "POST" });
   for (const m of list.richmenus ?? []) if (m.name === MENU_NAME && m.richMenuId !== created.richMenuId) await api(`https://api.line.me/v2/bot/richmenu/${m.richMenuId}`, { method: "DELETE" }).catch(() => null);
   return { id: created.richMenuId };
+}
+
+/** 某個代購、某個系列：哪些角色還沒到（每團加起來） */
+async function notArrivedItems(t: Tx, owner: string, c: Cat, agent: string, appUrl: string): Promise<BotMessage> {
+  const ak = normalizeKey(agent);
+  const bs = (
+    await t.purchaseBatch.findMany({
+      where: { orderedById: owner, status: { not: "CANCELLED" }, categoryId: c.id },
+      orderBy: { createdAt: "asc" },
+      select: { supplier: true, supplierRef: { select: { name: true } }, items: { select: { qty: true, cancelledQty: true, confirmedQty: true, product: { select: { id: true, name: true } }, receivingLines: { select: { receivedQty: true } } } } },
+    })
+  ).filter((b) => normalizeKey(b.supplierRef?.name ?? b.supplier ?? "") === ak);
+  const per = new Map<string, { name: string; waiting: number; unsure: number }>();
+  for (const b of bs)
+    for (const i of b.items) {
+      const active = i.qty - i.cancelledQty;
+      const w = Math.max(0, active - i.receivingLines.reduce((s2, l) => s2 + l.receivedQty, 0));
+      if (!w) continue;
+      const x = per.get(i.product.id) ?? { name: i.product.name, waiting: 0, unsure: 0 };
+      x.waiting += w;
+      x.unsure += Math.min(w, Math.max(0, active - i.confirmedQty));
+      per.set(i.product.id, x);
+    }
+  const rows = [...per.values()];
+  if (!rows.length) return { text: `「${agent}」在「${c.name}」的都到了。` };
+  const n = rows.reduce((s2, r) => s2 + r.waiting, 0);
+  const text = `${agent}（${c.name}）還沒到：\n${rows.map((r) => `${r.name} ×${r.waiting}${r.unsure ? `（未確認 ${r.unsure}）` : ""}`).join("\n")}\n共 ${n} 隻`;
+  return {
+    text,
+    flex: listCard(
+      "還沒到貨",
+      `${agent}・${c.name}`,
+      [["角色", 7], ["沒到", 3]],
+      rows.map((r) => ({ main: shortName(r.name, c.name), sub: r.unsure ? `未確認 ${r.unsure} 隻` : undefined, cols: [{ text: `${r.waiting} 隻`, bold: true }] })),
+      [pair(`共 ${rows.length} 種`, `${n} 隻`, { weight: "bold" }, { weight: "bold" }), tx_("收到了在 APP「收貨」登記，這裡就會少掉", { size: "xxs", color: MUTE })],
+      appUrl,
+      "/inventory",
+    ),
+    quick: [{ label: "已付款未到貨", text: "已付款未到貨" }, { label: `${cut(c.name, 8)} 庫存`, text: `${c.name} 庫存` }],
+  };
 }
