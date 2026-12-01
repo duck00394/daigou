@@ -5,7 +5,7 @@ import { randomInt, randomBytes, createHmac, timingSafeEqual } from "node:crypto
 import { BizError, type Tx } from "@/server/db";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
-import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, type Status, type CommitLine, type ResolvedLine } from "./ledger";
+import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, agentOf, saveAgentAlias, AgentAsk, type Status, type CommitLine, type ResolvedLine } from "./ledger";
 import { addProductAlias, saveCategory, listCustomCategoryTypes } from "./catalog";
 import { categoryType } from "@/lib/labels";
 import { seriesProfit } from "./preorder";
@@ -185,7 +185,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
 // ── 主程式：收到一則文字或按鈕 ──
-export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null };
+export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[] };
 
 export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMessage[] | null> {
   const text = (ev.text ?? "").trim();
@@ -235,6 +235,16 @@ export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<
     await del(t, `linebot:pending:${ev.lineUserId}`);
     return await ledger(t, ev, owner, { text, catId: null, seriesFirst: false, seriesName: null, picks: {}, eventId: ev.eventId, at: Date.now() }, appUrl);
   } catch (e) {
+    if (e instanceof AgentAsk) {
+      // 沒打全名：問是不是這個代購；選了就記住，接著把剛剛那句重新處理
+      await putJson(t, `linebot:agentfix:${ev.lineUserId}`, { text: text || null, postback: ev.postback ?? null, eventId: ev.eventId, typed: e.typed, options: e.candidates, allowNew: e.allowNew, newAgents: ev.newAgents ?? [], at: Date.now() });
+      return [
+        {
+          text: `「${e.typed}」是哪個代購？選一次之後就會記住，下次打「${e.typed}」就是它。`,
+          quick: [...e.candidates.map((c, i) => ({ label: c, data: `afix|${i}` })), ...(e.allowNew ? [{ label: `新的代購 ${e.typed}`, data: "afix|new" }] : []), { label: "都不是", data: "afix|no" }],
+        },
+      ];
+    }
     if (e instanceof BizError) return [{ text: `沒有記成功：${e.message}` }];
     throw e;
   }
@@ -287,6 +297,28 @@ function help(name: string, r: LedgerRules = DEFAULT_RULES): BotMessage {
 
 async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appUrl: string): Promise<BotMessage[] | null> {
   const [kind, a, b] = data.split("|");
+  if (kind === "sfix") {
+    const f = await getJson<{ text: string; eventId: string; at: number }>(t, `linebot:seriesfix:${ev.lineUserId}`);
+    await del(t, `linebot:seriesfix:${ev.lineUserId}`);
+    const c = await t.category.findUnique({ where: { id: a }, select: { name: true } });
+    if (!f || !c || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
+    return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: `${c.name}\n${f.text}`, newAgents: ev.newAgents }, appUrl);
+  }
+  if (kind === "afix") {
+    const f = await getJson<{ text: string | null; postback: string | null; eventId: string; typed: string; options: string[]; allowNew: boolean; newAgents: string[]; at: number }>(t, `linebot:agentfix:${ev.lineUserId}`);
+    await del(t, `linebot:agentfix:${ev.lineUserId}`);
+    if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
+    if (a === "no") return [{ text: `好，沒有記。代購名稱請打全名，或打得更完整一點。` }];
+    const newAgents = [...f.newAgents];
+    if (a === "new") newAgents.push(f.typed);
+    else {
+      const name = f.options[Number(a)];
+      if (!name) return [{ text: "請重新傳一次。" }];
+      await saveAgentAlias(t, BOT, f.typed, name);
+    }
+    // 重新處理剛剛那句（同一個編號，不會重複記）
+    return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: f.text ?? undefined, postback: f.postback ?? undefined, newAgents }, appUrl);
+  }
   if (kind === "undo") {
     const key = `linebot:undo:${a}`;
     const u = await getJson<{ kind?: "cut" | "refund" | "settle" | "mark" | "series"; series?: Parameters<typeof undoSeriesDone>[2]; snaps?: Parameters<typeof unmarkLedger>[3]; settles?: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }[]; batchIds: string[]; orderIds: string[]; done?: { batchItemId: string; qty: number }[]; parts?: { batchId: string; amount: number }[]; lineUserId: string; owner: string }>(t, key);
@@ -469,6 +501,8 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
     await del(t, `linebot:pending:${ev.lineUserId}`);
     return [await smartHelp(t, owner, p.text)];
   }
+  // 代購沒打全名：先問（可以選「新的代購」）
+  for (const l of pv.lines) l.agent = await agentOf(t, l.agent, { owner, allowNew: true, newAgents: ev.newAgents });
   // 對不到的：有像的、好幾個的一次問一個；完全沒有像的一起問「全部新建嗎」
   const plain: string[] = [];
   for (let li = 0; li < pv.lines.length; li++)
@@ -716,7 +750,8 @@ function moneyBody(m: { total: number; paid: number; due: number; owed: number }
 }
 const moneyText = (m: { total: number; paid: number; due: number; owed: number }) => `應付 ${nt(m.total)}　已轉 ${nt(m.paid)}　${m.owed > 0 ? `代購要退 ${nt(m.owed)}` : m.due > 0 ? `還要轉 ${nt(m.due)}` : "付清"}`;
 
-async function cutItems(t: Tx, ev: BotEvent, owner: string, agent: string, toks: string[], appUrl: string): Promise<BotMessage[]> {
+async function cutItems(t: Tx, ev: BotEvent, owner: string, agent0: string, toks: string[], appUrl: string): Promise<BotMessage[]> {
+  const agent = await agentOf(t, agent0, { owner });
   const items = toks.map((x) => {
     const m = /^(.+?)\*(\d+)$/.exec(x);
     return m ? { text: m[1], qty: Number(m[2]) } : { text: x, qty: null };
@@ -730,7 +765,8 @@ async function cutItems(t: Tx, ev: BotEvent, owner: string, agent: string, toks:
   return [{ text, flex: bubble("沒買到（砍單）", agent, body, [linkBtn("復原", { type: "postback", data: `undo|${key}`, displayText: "復原" }), linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/ledger${cat ? `?cat=${cat}` : ""}` })]) }];
 }
 
-async function refund(t: Tx, ev: BotEvent, owner: string, agent: string, amount: number, appUrl: string): Promise<BotMessage[]> {
+async function refund(t: Tx, ev: BotEvent, owner: string, agent0: string, amount: number, appUrl: string): Promise<BotMessage[]> {
+  const agent = await agentOf(t, agent0, { owner });
   const r = await refundLedger(t, BOT, { owner, agent, amount });
   const key = randomBytes(6).toString("hex");
   await putJson(t, `linebot:undo:${key}`, { kind: "refund", batchIds: [], orderIds: [], parts: r.parts, lineUserId: ev.lineUserId, owner });
@@ -838,6 +874,21 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
     plans.push(plan);
   }
   if (!plans.length) return null;
+  // 先把每一行的代購都認好（沒打全名的先問），全部認得了才開始記
+  for (const pl of plans) pl.agent = await agentOf(t, pl.agent, { owner, newAgents: ev.newAgents });
+  // 沒寫系列、這個代購在好幾個系列都還有錢沒轉：先問是哪個系列（不然錢會分到別的系列）
+  if (plans.length === 1 && !plans[0].catId && (plans[0].payAmount != null || plans[0].payRest)) {
+    const ak = normalizeKey(plans[0].agent);
+    const bs = (await t.purchaseBatch.findMany({ where: { orderedById: owner, status: { not: "CANCELLED" } }, select: { id: true, categoryId: true, supplier: true, supplierRef: { select: { name: true } } } })).filter((b) => normalizeKey(b.supplierRef?.name ?? b.supplier ?? "") === ak);
+    const { batchPaySummary } = await import("./batch-ops");
+    const pay = await batchPaySummary(t, bs.map((b) => b.id));
+    const cids = [...new Set(bs.filter((b) => (pay.get(b.id)?.dueTwd ?? 0) > 0).map((b) => b.categoryId).filter((x): x is string => !!x))];
+    if (cids.length > 1) {
+      const names = mine.filter((c) => cids.includes(c.id));
+      await putJson(t, `linebot:seriesfix:${ev.lineUserId}`, { text, eventId: ev.eventId, at: Date.now() });
+      return [{ text: `「${plans[0].agent}」在 ${names.length} 個系列都還有錢沒轉，這筆是哪個系列的？（下次在代購後面寫系列就不用選）`, quick: names.slice(0, 12).map((c) => ({ label: c.name, data: `sfix|${c.id}` })) }];
+    }
+  }
   const settles: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }[] = [];
   const cards: { agent: string; body: Record<string, unknown>[] }[] = [];
   const texts: string[] = [];

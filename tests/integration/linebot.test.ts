@@ -343,3 +343,55 @@ describe("LINE 記帳機器人：看不懂時給相關的例子", () => {
     expect(r.text).toContain("飯鍋 寶寶一番賞 已付清");
   });
 });
+
+describe("LINE 記帳機器人：代購沒打全名", () => {
+  it("「星願」問是不是「星願日本代購」，選了以後記住", async () => {
+    await bindAs("U1", jing);
+    const ana = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      await createProduct(t, actor, { name: "ANA吉伊 吊娃", categoryIds: [c], estCostTwd: 605 });
+      return c;
+    });
+    first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃*2"));
+    const a = first(await send("U1", "星願 ANA 已轉1210"));
+    expect(a.text).toContain("「星願」是哪個代購");
+    expect(a.quick!.map((q) => q.label)).toContain("星願日本代購");
+    expect(await prisma.supplierPayment.count()).toBe(0);
+    const b = first(await tap("U1", "afix|0"));
+    expect(b.text).toContain("付清");
+    let v = await tx((t) => ledgerView(t, { categoryId: ana, owner: jing }));
+    expect(v.rows[0].paid).toBe(1210);
+    // 記住了：下次直接用；新採購也會用全名
+    first(await send("U1", "ANA\n星願 ANA吉伊吊娃*1"));
+    v = await tx((t) => ledgerView(t, { categoryId: ana, owner: jing }));
+    expect(v.rows.map((r) => r.agent)).toEqual(["星願日本代購", "星願日本代購"]);
+    // 新採購：像但不是 → 可以選新的代購
+    const c = first(await send("U1", "ANA\n星願代購 ANA吉伊吊娃*1"));
+    expect(c.quick!.map((q) => q.label)).toContain("新的代購 星願代購");
+    first(await tap("U1", "afix|new"));
+    v = await tx((t) => ledgerView(t, { categoryId: ana, owner: jing }));
+    expect(v.rows.map((r) => r.agent).sort()).toEqual(["星願代購", "星願日本代購", "星願日本代購"].sort());
+  });
+});
+
+describe("LINE 記帳機器人：代購在好幾個系列都欠錢", () => {
+  it("沒寫系列就先問哪個系列", async () => {
+    await bindAs("U1", jing);
+    const [ana, geisha] = await tx(async (t) => {
+      const a = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      const g = (await saveCategory(t, actor, null, { name: "藝妓&和服 本舖限定" })).id;
+      await createProduct(t, actor, { name: "ANA吉伊 吊娃", categoryIds: [a], estCostTwd: 605 });
+      await createProduct(t, actor, { name: "藝妓吉伊 吊娃", categoryIds: [g], estCostTwd: 605 });
+      return [a, g];
+    });
+    first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃*1"));
+    first(await send("U1", "藝妓&和服 本舖限定\n星願日本代購 藝妓吉伊吊娃*1"));
+    const a = first(await send("U1", "星願日本代購 已轉605 尾款65賣貨便"));
+    expect(a.text).toContain("這筆是哪個系列");
+    const b = first(await tap("U1", `sfix|${ana}`));
+    expect(b.text).toContain("應付賣貨便 65");
+    const va = await tx((t) => ledgerView(t, { categoryId: ana, owner: jing }));
+    const vg = await tx((t) => ledgerView(t, { categoryId: geisha, owner: jing }));
+    expect([va.rows[0].paid, vg.rows[0].paid]).toEqual([605, 0]);
+  });
+});

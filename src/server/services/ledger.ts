@@ -188,6 +188,8 @@ export async function previewLedger(t: Tx, input: { categoryId: string; text: st
     if (noAgent) m.warnings.unshift(`「${agentName}」是角色：最前面要先寫跟誰買（代購名稱），例：QQ ${l.raw}`);
     return { noAgent, raw: l.raw, agent: l.agent, paid: l.paid.reduce((a, x) => a + x, 0), ship: l.ship, extra2: l.extra2 ?? 0, need2: l.need2, ...m, warnings: [...m.warnings, ...(l.skipped.length ? [`看不懂：${l.skipped.join(" ")}`] : [])] };
   });
+  // 記住的簡稱換成全名（「星願」→「星願日本代購」）
+  for (const l of lines) if (!l.noAgent) l.agent = (await agentExact(t, l.agent)) ?? l.agent;
   return { series: parsed.series, lines, ignored: parsed.ignored };
 }
 
@@ -858,4 +860,65 @@ export async function undoSeriesDone(t: Tx, actor: Actor, input: { payIds: strin
   for (const r of input.received) await undoReceiving(t, actor, { batchId: r.batchId, recordId: r.recordId });
   for (const id of input.payIds) await voidSupplierPayment(t, actor, id, "採購帳復原");
   for (const c of input.confirmed) await t.purchaseBatchItem.update({ where: { id: c.id }, data: { confirmedQty: c.from } });
+}
+
+// ── 代購名稱：沒打全名也找得到；選過一次就記住（「星願」→「星願日本代購」） ──
+const AGENT_ALIAS = "ledger:agentalias";
+
+export class AgentAsk extends Error {
+  constructor(
+    public typed: string,
+    public candidates: string[],
+    public allowNew: boolean,
+  ) {
+    super(`「${typed}」是哪個代購？`);
+  }
+}
+
+async function agentAliasMap(t: Tx): Promise<Record<string, string>> {
+  const r = await t.appSetting.findUnique({ where: { key: AGENT_ALIAS } });
+  try {
+    return r ? (JSON.parse(r.value) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveAgentAlias(t: Tx, actor: Actor, typed: string, name: string) {
+  const m = await agentAliasMap(t);
+  m[normalizeKey(typed)] = name;
+  await t.appSetting.upsert({ where: { key: AGENT_ALIAS }, create: { key: AGENT_ALIAS, value: JSON.stringify(m) }, update: { value: JSON.stringify(m) } });
+  await audit(t, actor, "ledger.agent.alias", "AppSetting", AGENT_ALIAS, { typed, name });
+}
+
+/** 只用全名、記住的簡稱對；對不到回 null（APP 預覽用，不問） */
+export async function agentExact(t: Tx, typed: string): Promise<string | null> {
+  const k = normalizeKey(typed);
+  if (!k) return null;
+  const sup = await t.supplier.findMany({ select: { name: true } });
+  const hit = sup.find((s) => normalizeKey(s.name) === k);
+  if (hit) return hit.name;
+  const alias = (await agentAliasMap(t))[k];
+  return alias && sup.some((s) => s.name === alias) ? alias : null;
+}
+
+/**
+ * 打的代購名稱 → 全名。全名或記住的簡稱：直接用；
+ * 有像的（名稱裡有這幾個字、或很像）：丟 AgentAsk 讓機器人問「是不是這個」；
+ * 都沒有：allowNew＝新的代購，否則說找不到
+ */
+export async function agentOf(t: Tx, typed: string, opts: { owner: string | null; allowNew?: boolean; newAgents?: string[] }) {
+  const exact = await agentExact(t, typed);
+  if (exact) return exact;
+  const k = normalizeKey(typed);
+  if (opts.newAgents?.some((x) => normalizeKey(x) === k)) return typed;
+  const mine = opts.owner ? await t.purchaseBatch.findMany({ where: { orderedById: opts.owner }, orderBy: { createdAt: "desc" }, select: { supplier: true, supplierRef: { select: { name: true } } } }) : [];
+  const names = [...new Set([...mine.map((b) => b.supplierRef?.name ?? b.supplier ?? ""), ...(await t.supplier.findMany({ where: { active: true }, select: { name: true } })).map((s) => s.name)].filter(Boolean))];
+  const cand = names.filter((n) => {
+    const nk = normalizeKey(n);
+    return (k.length >= 1 && nk.includes(k)) || (nk.length >= 2 && k.includes(nk)) || (k.length >= 2 && (subseq(k, nk) || similarity(nk, k) >= 0.6));
+  });
+  if (cand.length) throw new AgentAsk(typed, cand.slice(0, 11), !!opts.allowNew);
+  if (opts.allowNew) return typed;
+  throw new BizError(`找不到代購「${typed}」`);
 }
