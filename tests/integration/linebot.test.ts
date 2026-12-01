@@ -395,3 +395,22 @@ describe("LINE 記帳機器人：代購在好幾個系列都欠錢", () => {
     expect([va.rows[0].paid, vg.rows[0].paid]).toEqual([605, 0]);
   });
 });
+
+describe("LINE 記帳機器人：已付款未到貨", () => {
+  it("列出錢付了、東西還沒收到的", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      await createProduct(t, actor, { name: "ANA吉伊 吊娃", categoryIds: [c], estCostTwd: 605 });
+    });
+    first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃*2 已轉1210"));
+    first(await send("U1", "ANA\n飯鍋 ANA吉伊吊娃*1"));
+    for (const q of ["已付款未到貨", "已付未到", "付了還沒到", "ANA 已付款但還沒到貨的有哪些"]) {
+      const r = first(await send("U1", q));
+      expect(r.text).toContain("ANA｜星願日本代購：沒到 2 隻、已付 1,210、付清");
+      expect(r.text).not.toContain("飯鍋");
+    }
+    first(await send("U1", "ANA 已全部到貨"));
+    expect(first(await send("U1", "已付款未到貨")).text).toBe("沒有已付款、還沒到貨的。");
+  });
+});
