@@ -4,7 +4,7 @@
 import { BizError, type Tx } from "@/server/db";
 import { audit, type Actor } from "./common";
 import { normalizeKey, similarity } from "@/lib/normalize";
-import { parseLedger, type LedgerLine, type Mark } from "@/lib/ledger-parse";
+import { parseLedger, DEFAULT_RULES, type LedgerLine, type LedgerRules, type Mark } from "@/lib/ledger-parse";
 import { createBatch, addBatchCost, deleteBatch } from "./purchase";
 import { addSupplierPayment } from "./supplier-payments";
 import { createProduct } from "./catalog";
@@ -139,7 +139,7 @@ function money(line: LedgerLine, items: ResolvedItem[]): Pick<ResolvedLine, "tot
 
 /** 打字時即時看「看得懂什麼」：不寫資料 */
 export async function previewLedger(t: Tx, input: { categoryId: string; text: string; seriesFirst?: boolean }) {
-  const parsed = parseLedger(input.text, { seriesFirst: input.seriesFirst });
+  const parsed = parseLedger(input.text, { seriesFirst: input.seriesFirst, rules: await getLedgerRules(t) });
   const ps = await seriesProducts(t, input.categoryId);
   const lines: ResolvedLine[] = parsed.lines.map((l) => {
     const m = money(l, resolveItems(ps, l));
@@ -197,6 +197,8 @@ export async function commitLedger(t: Tx, actor: Actor, input: { categoryId: str
       items: items.map((i) => ({ productId: i.productId, qty: i.qty, unitCost: i.unitCost, currency: "TWD" })),
     });
     batchIds.push(b.id);
+    // 採購帳記的＝代購說買到了：直接算「一定到」（不用再去對單）；沒買到的之後用「沒買到」砍
+    for (const it of await t.purchaseBatchItem.findMany({ where: { batchId: b.id }, select: { id: true, qty: true } })) await t.purchaseBatchItem.update({ where: { id: it.id }, data: { confirmedQty: it.qty } });
     if (l.ship > 0) await addBatchCost(t, actor, { batchId: b.id, kind: "TW_DOMESTIC_SHIPPING", currency: "TWD", amount: l.ship, method: "BY_QTY", note: "賣貨便" });
     if (l.extra2 > 0) await addBatchCost(t, actor, { batchId: b.id, kind: "OTHER", currency: "TWD", amount: l.extra2, method: "BY_QTY", note: "二補" });
     if (l.paid > 0) await addSupplierPayment(t, actor, { batchId: b.id, paidById: input.owner, paidAt: new Date(), amount: l.paid, currency: "TWD", note: LEDGER_TAG, dedupeKey: `ledger:${input.idemKey}:${b.id}` });
@@ -345,8 +347,9 @@ export async function ledgerView(t: Tx, input: { categoryId: string; owner: stri
   });
   // 每個角色：買了、上架、已賣、手上（在庫）、還沒到
   const pids = [...new Set(rows.flatMap((r) => r.items.map((i) => i.productId)))];
-  const { inventoryFor } = await import("./mine");
-  const inv = pids.length ? await inventoryFor(t, pids, input.owner) : new Map();
+  // 庫存數字跟「庫存」頁同一套：現有＋一定到－客人訂（不一定到的不算）
+  const { stockLeft } = await import("./stock-left");
+  const stock = pids.length ? (await stockLeft(t, pids, input.owner)).byProduct : new Map();
   const per = new Map<string, { name: string; bought: number; koca: number; myship: number; sold: number }>();
   for (const r of rows)
     for (const i of r.items) {
@@ -357,9 +360,39 @@ export async function ledgerView(t: Tx, input: { categoryId: string; owner: stri
       x.sold += i.sold;
       per.set(i.productId, x);
     }
+  // 已賣：APP 裡賣掉的（客人訂單、現貨出售）也算，不只採購帳上標的 ✅
+  const sales = pids.length
+    ? await t.orderItem.findMany({ where: { productId: { in: pids }, order: { cancelledAt: null, confirmation: "CONFIRMED" }, ...(input.owner ? { ownerKey: input.owner } : {}) }, select: { productId: true, qty: true, cancelledQtyCache: true, order: { select: { salesChannel: true } } } })
+    : [];
+  const soldAll = new Map<string, number>();
+  // 在哪個平台賣的（沒填平台的算「其他」）
+  const soldBy = new Map<string, Record<string, number>>();
+  for (const o of sales) {
+    const q = Math.max(0, o.qty - o.cancelledQtyCache);
+    if (!q) continue;
+    soldAll.set(o.productId, (soldAll.get(o.productId) ?? 0) + q);
+    const m = soldBy.get(o.productId) ?? {};
+    const ch = o.order.salesChannel?.trim() || "其他";
+    m[ch] = (m[ch] ?? 0) + q;
+    soldBy.set(o.productId, m);
+  }
   const chars = [...per.entries()].map(([id, x]) => {
-    const s = inv.get(id) as { onHand?: number; incoming?: number } | undefined;
-    return { productId: id, ...x, onHand: s?.onHand ?? 0, incoming: s?.incoming ?? 0, left: x.bought - x.koca - x.myship - x.sold };
+    const st = stock.get(id) as { s: { onHand: number; incoming: number; openDemand: number }; unsure: number; left: number } | undefined;
+    const sold = Math.max(x.sold, soldAll.get(id) ?? 0);
+    const onHand = st?.s.onHand ?? 0;
+    const unsure = st?.unsure ?? 0;
+    return {
+      productId: id,
+      ...x,
+      sold, // 已賣（含還沒給客人的）
+      soldBy: soldBy.get(id) ?? {}, // 在哪個平台賣的
+      onHand, // 現有
+      sure: Math.max(0, (st?.s.incoming ?? 0) - unsure), // 一定到
+      unsure, // 不一定到
+      demand: st?.s.openDemand ?? 0, // 客人訂（已賣還沒給的）
+      incoming: st?.s.incoming ?? 0,
+      left: st?.left ?? 0, // 庫存（跟庫存頁一樣）
+    };
   });
   const totals = {
     total: rows.reduce((a, r) => a + r.total, 0),
@@ -371,6 +404,48 @@ export async function ledgerView(t: Tx, input: { categoryId: string; owner: stri
     shipCount: rows.filter((r) => r.ship > 0).length,
   };
   return { rows, chars, totals };
+}
+
+// ── 記帳寫法（設定裡可以改） ──
+const RULES_KEY = "ledger:rules";
+const RULE_KEYS = Object.keys(DEFAULT_RULES) as (keyof LedgerRules)[];
+
+export async function getLedgerRules(t: Tx): Promise<LedgerRules> {
+  const r = await t.appSetting.findUnique({ where: { key: RULES_KEY } });
+  if (!r) return DEFAULT_RULES;
+  try {
+    const v = JSON.parse(r.value) as Partial<LedgerRules>;
+    return Object.fromEntries(RULE_KEYS.map((k) => [k, Array.isArray(v[k]) && v[k]!.length ? v[k]! : DEFAULT_RULES[k]])) as LedgerRules;
+  } catch {
+    return DEFAULT_RULES;
+  }
+}
+
+const RULE_LABEL: Record<keyof LedgerRules, string> = { koca: "KOCA 上架的符號", myship: "賣貨便上架的符號", sold: "已賣掉的符號", paid: "已轉的說法", ship: "運費的說法", cut: "沒買到的說法", refund: "退款的說法" };
+
+/** 存記帳寫法：null＝回到預設。每一種至少一個；不能有數字、空白、*；符號不能重複用在兩種 */
+export async function setLedgerRules(t: Tx, actor: Actor, rules: LedgerRules | null) {
+  if (!rules) {
+    await t.appSetting.deleteMany({ where: { key: RULES_KEY } });
+    await audit(t, actor, "ledger.rules.reset", "AppSetting", RULES_KEY, {});
+    return DEFAULT_RULES;
+  }
+  const clean = Object.fromEntries(RULE_KEYS.map((k) => [k, [...new Set((rules[k] ?? []).map((x) => x.trim()).filter(Boolean))]])) as LedgerRules;
+  const seen = new Map<string, keyof LedgerRules>();
+  for (const k of RULE_KEYS) {
+    if (!clean[k].length) throw new BizError(`「${RULE_LABEL[k]}」至少要留一個`);
+    if (clean[k].length > 20) throw new BizError(`「${RULE_LABEL[k]}」最多 20 個`);
+    for (const x of clean[k]) {
+      if (x.length > 10) throw new BizError(`「${x}」太長了（最多 10 個字）`);
+      if (/[\d\s*＊+＋、,，]/.test(x)) throw new BizError(`「${x}」不能有數字、空白、*、+、頓號`);
+      const prev = seen.get(x);
+      if (prev && prev !== k) throw new BizError(`「${x}」同時出現在「${RULE_LABEL[prev]}」和「${RULE_LABEL[k]}」`);
+      seen.set(x, k);
+    }
+  }
+  await t.appSetting.upsert({ where: { key: RULES_KEY }, create: { key: RULES_KEY, value: JSON.stringify(clean) }, update: { value: JSON.stringify(clean) } });
+  await audit(t, actor, "ledger.rules.set", "AppSetting", RULES_KEY, clean);
+  return clean;
 }
 
 // ── 沒買到（砍單）、代購退款 ──

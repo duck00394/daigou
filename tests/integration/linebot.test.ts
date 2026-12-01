@@ -65,7 +65,7 @@ describe("LINE 記帳機器人", () => {
     // 庫存
     const s = first(await send("U1", "庫存")).text;
     expect(s).toContain("【診所系列】");
-    expect(s).toContain("醫生兔兔 剩2");
+    expect(s).toContain("醫生兔兔 庫存2");
     expect(first(await send("U2", "庫存")).text).toContain("還沒有記過");
     expect(first(await send("U1", "庫存 醫生")).text).toContain("醫生兔兔");
     // 復原
@@ -126,5 +126,28 @@ describe("LINE 記帳機器人：沒買到、退款", () => {
     expect(v.rows[0].paid).toBe(1500);
     expect(first(await send("U1", "QQ 吉伊沒買到")).text).toContain("沒有「吉伊」");
     expect(await checkIntegrity(prisma)).toEqual([]);
+  });
+});
+
+describe("LINE 記帳機器人：庫存寫法、改記帳寫法", () => {
+  it("「診所 庫存」「診所庫存」也是查庫存；已賣算 APP 賣掉的；改寫法馬上生效", async () => {
+    await bindAs("U1", jing);
+    await send("U1", "診所系列\nQQ 醫生兔兔*2 ✅醫生師傅 已轉1620");
+    for (const q of ["診所 庫存", "診所庫存", "庫存診所"]) {
+      const r = first(await send("U1", q));
+      expect(r.text).toContain("【診所系列】庫存 2・客人訂 1");
+      expect(r.text).not.toContain("醫生師傅"); // 庫存 0 的不列
+      expect(JSON.stringify(r.flex)).toContain("客人訂");
+    }
+    // 改寫法：⭐＝KOCA 上架、「匯了」＝已轉、「沒貨」＝沒買到
+    const { setLedgerRules } = await import("@/server/services/ledger");
+    const { DEFAULT_RULES } = await import("@/lib/ledger-parse");
+    await tx((t) => setLedgerRules(t, actor, { ...DEFAULT_RULES, koca: ["⭐"], paid: ["匯了"], cut: ["沒貨"] }));
+    const r = first(await send("U1", "飯鍋 ⭐小甲蟲 護士兔兔 匯了950"));
+    expect(r.text).toContain("小甲蟲（KOCA 上架）");
+    expect(r.text).toContain("已轉 950");
+    expect(first(await send("U1", "飯鍋 護士兔兔沒貨")).text).toContain("沒買到");
+    await expect(tx((t) => setLedgerRules(t, actor, { ...DEFAULT_RULES, koca: ["✅"] }))).rejects.toThrow("同時出現");
+    await tx((t) => setLedgerRules(t, actor, null));
   });
 });

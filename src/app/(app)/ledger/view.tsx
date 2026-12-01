@@ -173,8 +173,8 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
                 <th className="px-1.5 py-2 text-right font-medium">KOCA</th>
                 <th className="px-1.5 py-2 text-right font-medium">賣貨便</th>
                 <th className="px-2 py-2 text-right font-medium">已賣</th>
-                <th className="bg-ai-soft px-2 py-2 text-right font-semibold text-ink">剩下</th>
-                <th className="px-2 py-2 text-right font-medium">到了</th>
+                <th className="bg-ai-soft px-2 py-2 text-right font-semibold text-ink">庫存</th>
+                <th className="px-2 py-2 text-right font-medium">現有</th>
               </tr>
             </thead>
             <tbody>
@@ -185,7 +185,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
                   <td className="num px-1.5 text-right">{c.koca}</td>
                   <td className="num px-1.5 text-right">{c.myship}</td>
                   <td className="num px-2 text-right">{c.sold}</td>
-                  <td className="num bg-ai-soft px-2 text-right font-semibold">{c.left}</td>
+                  <td className={`num bg-ai-soft px-2 text-right font-semibold ${c.left < 0 ? "text-bad" : ""}`}>{c.left}</td>
                   <td className="num px-2 text-right text-mute">{c.onHand}</td>
                 </tr>
               ))}
@@ -198,7 +198,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
             {data.totals.overAgents.length > 0 && <div className="text-warn">多轉：{data.totals.overAgents.join("、")}</div>}
             {data.totals.shipCount > 0 && <div className="text-mute">賣貨便運費 {data.totals.shipCount} 筆、NT${nt(data.totals.ship)}</div>}
           </div>
-          <p className="px-3 pb-2 text-[12px] text-mute">KOCA、賣貨便＝上架中；剩下＝買了 − 上架 − 已賣；到了＝已經收到、在手上的</p>
+          <p className="px-3 pb-2 text-[12px] text-mute">KOCA、賣貨便＝上架中；已賣含還沒給客人的；庫存跟「庫存」頁一樣＝現有＋一定到－客人訂；現有＝已經收到、在手上的</p>
         </section>
       )}
     </div>

@@ -71,3 +71,10 @@ export async function ledgerRefundAction(input: { batchId: string; amount: numbe
     return tx((t) => recordRefund(t, a, v.batchId, v.amount));
   });
 }
+
+/** 記帳寫法：存（null＝回到預設） */
+export async function setLedgerRulesAction(rules: Record<string, string[]> | null) {
+  const list = z.array(z.string().max(10)).max(20);
+  const v = rules ? z.object({ koca: list, myship: list, sold: list, paid: list, ship: list, cut: list, refund: list }).parse(rules) : null;
+  return run((a) => tx((t) => L.setLedgerRules(t, a, v)));
+}

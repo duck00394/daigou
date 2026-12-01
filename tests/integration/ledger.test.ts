@@ -97,7 +97,7 @@ describe("採購帳：賣貨便上架", () => {
     await tx((t) => commitLedger(t, a, { categoryId: cat, owner: "op_a", lines: toCommit(pv.lines), idemKey: "myship-1234" }));
     let v = await tx((t) => ledgerView(t, { categoryId: cat, owner: "op_a" }));
     const doc = () => v.chars.find((c) => c.name === "醫生兔兔")!;
-    expect([doc().myship, doc().koca, doc().left]).toEqual([2, 0, 0]);
+    expect([doc().myship, doc().koca, doc().left]).toEqual([2, 0, 2]); // 上架中還是自己的庫存（跟庫存頁一樣）
     const bi = v.rows[0].items.find((i) => i.name === "醫生兔兔")!;
     // 一隻移到 KOCA
     await tx((t) => setStatus(t, a, { owner: "op_a", batchItemId: bi.id, productId: bi.productId, qty: 1, to: "koca", price: null, categoryId: cat }));

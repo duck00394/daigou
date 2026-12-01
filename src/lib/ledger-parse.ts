@@ -21,22 +21,60 @@ const half = (s: string) =>
     .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
     .replace(/[＊✕✖×xX]/g, (c, i, all) => (/\d/.test(all[i + 1] ?? "") ? "*" : c))
     .replace(/＊/g, "*")
-    .replace(/，/g, ",");
+    .replace(/，/g, ",")
+    .replace(/\uFE0F/g, "");
 
 const num = (s: string) => Number(s.replace(/,/g, ""));
-const KOCA = /[❌✗✘]/g;
-const SOLD = /[✅✔✓☑]/g;
-// ⭕＝賣貨便上架（「20賣貨便」是運費，所以上架用符號）
-const MYSHIP = /[⭕○◯]/g;
+
+/** 記帳寫法（可以在設定改）：符號、說法 */
+export type LedgerRules = { koca: string[]; myship: string[]; sold: string[]; paid: string[]; ship: string[]; cut: string[]; refund: string[] };
+export const DEFAULT_RULES: LedgerRules = {
+  koca: ["❌", "✗", "✘"],
+  // ⭕＝賣貨便上架（「20賣貨便」是運費，所以上架用符號）
+  myship: ["⭕", "○", "◯"],
+  sold: ["✅", "✔", "✓", "☑"],
+  paid: ["已轉", "已付", "已匯"],
+  ship: ["賣貨便", "運費"],
+  cut: ["沒買到", "沒有買到", "沒搶到", "被砍單", "被砍", "砍單", "砍掉"],
+  refund: ["已退款", "以退款", "已退", "退款", "退回", "退了", "退"],
+};
+const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** 好幾個說法 → 一個比對式（長的先比，「已退款」先於「退」） */
+export const alt = (xs: string[]) => [...new Set(xs.filter(Boolean))].sort((a, b) => b.length - a.length).map(esc).join("|") || "(?!)";
+
+type Compiled = { KOCA: RegExp; SOLD: RegExp; MYSHIP: RegExp; SYM: string; PAID: RegExp; SHIP1: RegExp; SHIP2: RegExp; SKIP: RegExp; AMT: RegExp };
+const cache = new Map<string, Compiled>();
+function compile(r: LedgerRules): Compiled {
+  const key = JSON.stringify(r);
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const sym = alt([...r.koca, ...r.sold, ...r.myship]);
+  const paid = alt(r.paid);
+  const ship = alt(r.ship);
+  const c: Compiled = {
+    KOCA: new RegExp(alt(r.koca), "g"),
+    SOLD: new RegExp(alt(r.sold), "g"),
+    MYSHIP: new RegExp(alt(r.myship), "g"),
+    SYM: sym,
+    PAID: new RegExp(`^(?:${paid})\\s*([\\d,]+)元?$`),
+    SHIP1: new RegExp(`^([\\d,]+)元?(?:${ship})$`),
+    SHIP2: new RegExp(`^(?:${ship})([\\d,]+)元?$`),
+    SKIP: new RegExp(`轉帳|上架商品|${paid}`),
+    AMT: new RegExp(`^((?:${paid})[\\d,]+元?|[\\d,]+元?(?:${ship})|(?:${ship})[\\d,]+元?|(需)?二補([\\d,]+元?)?|(總額|總共|共)[\\d,]+元?)$`),
+  };
+  cache.set(key, c);
+  return c;
+}
 
 /** 一行字 → 一個代購；沒有代購名字或什麼都沒有就回傳 null */
-export function parseLine(raw0: string): LedgerLine | null {
+export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): LedgerLine | null {
   const raw = raw0.trim();
   if (!raw) return null;
+  const { KOCA, SOLD, MYSHIP, SYM, PAID, SHIP1, SHIP2, SKIP } = compile(rules);
   // 「❌ 護士獅薩」「護士獅薩 ❌」：符號和角色中間有空白的，黏到旁邊的角色上
   const text = half(raw)
-    .replace(/(^|\s)([❌✗✘✅✔✓☑⭕○◯]+)\s+(?=[^\s❌✗✘✅✔✓☑⭕○◯])/g, "$1$2")
-    .replace(/(\S)\s+([❌✗✘✅✔✓☑⭕○◯]+)(?=\s|$)/g, "$1$2");
+    .replace(new RegExp(`(^|\\s)((?:${SYM})+)\\s+(?!\\s|${SYM})`, "g"), "$1$2")
+    .replace(new RegExp(`(\\S)\\s+((?:${SYM})+)(?=\\s|$)`, "g"), "$1$2");
   const tokens = text
     // 「醫生兔兔 750*2」「吉伊*3 每隻都580」：價錢跟前面的角色黏起來
     .replace(/\s+(?=(?:每(?:隻|個)都?|一(?:隻|個)|@)\s*\d)/g, "")
@@ -48,11 +86,11 @@ export function parseLine(raw0: string): LedgerLine | null {
   let first = true;
   for (const tk of tokens) {
     let m: RegExpExecArray | null;
-    if ((m = /^已(?:轉|付|匯)\s*([\d,]+)元?$/.exec(tk))) {
+    if ((m = PAID.exec(tk))) {
       line.paid.push(num(m[1]));
       continue;
     }
-    if ((m = /^([\d,]+)元?(?:賣貨便|運費)$/.exec(tk)) || (m = /^(?:賣貨便|運費)([\d,]+)元?$/.exec(tk))) {
+    if ((m = SHIP1.exec(tk)) || (m = SHIP2.exec(tk))) {
       line.ship += num(m[1]);
       continue;
     }
@@ -100,7 +138,7 @@ export function parseLine(raw0: string): LedgerLine | null {
       t = m[1];
       qty = Number(m[2]);
     }
-    if (/^\d+$/.test(t) || /轉帳|已轉|已付|上架商品/.test(t)) {
+    if (/^\d+$/.test(t) || SKIP.test(t)) {
       line.skipped.push(tk);
       continue;
     }
@@ -115,19 +153,20 @@ export function parseLine(raw0: string): LedgerLine | null {
  * - 第一行只有一個詞、沒有金額 → 當成系列名稱（LINE 用；頁面上系列另外選）
  * - 「❌為Koca已上架商品」這種說明、只有名字沒有角色也沒有金額的行會略過
  */
-export function parseLedger(text: string, opts: { seriesFirst?: boolean } = {}) {
+export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?: LedgerRules } = {}) {
+  const rules = opts.rules ?? DEFAULT_RULES;
   const rows = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   let series: string | null = null;
   if (opts.seriesFirst && rows.length && !/\d/.test(rows[0]) && !/\s/.test(rows[0].replace(/\s*系列$/, "系列"))) series = rows.shift()!;
   const lines: LedgerLine[] = [];
   const ignored: string[] = [];
   // 只有金額的行（「20賣貨便」「已轉2056」）是上一個代購的，接到上一行
-  const AMT = /^(已(轉|付|匯)[\d,]+元?|[\d,]+元?(賣貨便|運費)|(賣貨便|運費)[\d,]+元?|(需)?二補([\d,]+元?)?|(總額|總共|共)[\d,]+元?)$/;
+  const { AMT } = compile(rules);
   for (const r of rows) {
     const toks = half(r).split(/[\s、,]+/).filter(Boolean);
     if (lines.length && toks.length && toks.every((x) => AMT.test(x))) {
       const prev = lines[lines.length - 1];
-      const extra = parseLine(`_ ${r}`)!;
+      const extra = parseLine(`_ ${r}`, rules)!;
       prev.raw += ` ${r}`;
       prev.paid.push(...extra.paid);
       prev.ship += extra.ship;
@@ -136,7 +175,7 @@ export function parseLedger(text: string, opts: { seriesFirst?: boolean } = {}) 
       if (extra.total != null) prev.total = extra.total;
       continue;
     }
-    const l = parseLine(r);
+    const l = parseLine(r, rules);
     if (!l || (!l.items.length && !l.paid.length && l.total == null && !l.ship && l.extra2 == null)) {
       ignored.push(r);
       continue;

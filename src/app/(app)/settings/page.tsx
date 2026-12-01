@@ -18,6 +18,9 @@ import { ModePicker } from "@/components/mode";
 import { listShippingMethods } from "@/server/services/shipping-methods";
 import { listBindings } from "@/server/services/linebot";
 import { LineBotBind } from "./line-bot";
+import { LedgerRulesForm } from "./ledger-rules";
+import { getLedgerRules } from "@/server/services/ledger";
+import { DEFAULT_RULES } from "@/lib/ledger-parse";
 
 export const metadata = { title: "匯出、備份與設定" };
 
@@ -54,6 +57,7 @@ export default async function Settings() {
   const pins = await getNavPins(prisma, me);
   const meName = me ? (operators.find((o) => o.id === me)?.name ?? null) : null;
   const bindings = me ? await tx((t) => listBindings(t, me)) : [];
+  const ledgerRules = await tx((t) => getLedgerRules(t));
   const botOn = !!(process.env.LINE_BOT_CHANNEL_SECRET?.trim() && process.env.LINE_BOT_ACCESS_TOKEN?.trim());
   return (
     <div className="space-y-6">
@@ -93,6 +97,11 @@ export default async function Settings() {
           <Section title="LINE 記帳機器人">
             <LineBotBind meName={meName} bindings={bindings.map((b) => ({ lineUserId: b.lineUserId, name: b.name }))} configured={botOn} />
           </Section>
+          <div id="ledger-rules" className="scroll-mt-20">
+            <Section title="記帳寫法（採購帳、LINE 機器人）">
+              <LedgerRulesForm rules={ledgerRules} defaults={DEFAULT_RULES} />
+            </Section>
+          </div>
         </div>
       </section>
 

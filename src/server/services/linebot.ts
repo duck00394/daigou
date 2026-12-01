@@ -5,8 +5,9 @@ import { randomInt, randomBytes, createHmac, timingSafeEqual } from "node:crypto
 import { BizError, type Tx } from "@/server/db";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
-import { previewLedger, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, type CommitLine, type ResolvedLine } from "./ledger";
+import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, type CommitLine, type ResolvedLine } from "./ledger";
 import { addProductAlias, saveCategory } from "./catalog";
+import { alt, DEFAULT_RULES, type LedgerRules } from "@/lib/ledger-parse";
 
 const BOT: Actor = { userId: null };
 const CODE_MIN = 10;
@@ -191,18 +192,20 @@ export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<
   try {
     if (ev.postback) return await onPostback(t, ev, owner, ev.postback, appUrl);
     if (!text) return null;
-    if (/^(說明|怎麼用|幫助|help|\?|？)$/i.test(text)) return [help(op.name)];
+    const rules = await getLedgerRules(t);
+    if (/^(說明|怎麼用|幫助|help|\?|？)$/i.test(text)) return [help(op.name, rules)];
     if (/^取消$/.test(text)) {
       await del(t, `linebot:pending:${ev.lineUserId}`);
       return [{ text: "好，剛剛那筆不記了。" }];
     }
-    const sm = text.match(/^庫存(?:\s+(.+))?$/s);
+    // 「庫存」「庫存 ANA」「ANA 庫存」「ANA庫存」
+    const sm = text.match(/^(?:查)?庫存\s*(.*)$/s) ?? text.match(/^(.+?)\s*(?:的)?庫存$/s);
     if (sm) return await stock(t, owner, (sm[1] ?? "").trim(), 0);
     // 「QQ 已退款500」「QQ 退500」
-    const rm = text.match(/^(\S+?)\s*(?:已|以|有)?退(?:款|回|錢|了)?\s*([\d,]+)\s*元?$/);
+    const rm = text.match(new RegExp(`^(\\S+?)\\s*(?:${alt(rules.refund)})\\s*([\\d,]+)\\s*元?$`));
     if (rm) return await refund(t, ev, owner, rm[1], Number(rm[2].replace(/,/g, "")), appUrl);
     // 「QQ 醫生師傅沒買到」「QQ 醫生師傅*1 砍單」「砍單 QQ 醫生師傅」
-    const CUT = /(沒買到|沒有買到|沒搶到|被砍單|被砍|砍單|砍掉)/;
+    const CUT = new RegExp(`(${alt(rules.cut)})`);
     if (CUT.test(text) && !/\n/.test(text.trim())) {
       const body = text.replace(CUT, " ").trim();
       const toks = body.split(/[\s、,+＋]+/).filter(Boolean);
@@ -227,27 +230,28 @@ async function bind(t: Tx, ev: BotEvent, code: string): Promise<BotMessage[]> {
   await putJson(t, `linebot:bind:${ev.lineUserId}`, { operatorId: op.id, name: ev.displayName ?? "LINE", at: Date.now() });
   await del(t, key);
   await audit(t, BOT, "linebot.bind", "Operator", op.id, {});
-  return [{ ...help(""), text: `綁好了，之後在這裡記的、查的都是「${op.name}」的。\n\n${help("").text}` }];
+  const h = help("", await getLedgerRules(t));
+  return [{ ...h, text: `綁好了，之後在這裡記的、查的都是「${op.name}」的。\n\n${h.text}` }];
 }
 
-function help(name: string): BotMessage {
+function help(name: string, r: LedgerRules = DEFAULT_RULES): BotMessage {
   return {
     text: [
       ...(name ? [`（${name}）`] : []),
       "記帳：第一行寫系列，下面一行一個代購",
       "例：",
       "野餐系列",
-      "QQ 護士兔兔 獅薩*2 已轉1750 20賣貨便",
-      "讀品 醫生兔兔*2 ❌小甲蟲 已付1900",
+      `QQ 護士兔兔 獅薩*2 ${r.paid[0]}1750 20${r.ship[0]}`,
+      `讀品 醫生兔兔 750*2+${r.koca[0]}小甲蟲 ${r.paid[0]}1900`,
       "",
       "*2＝買兩隻、角色後面寫數字＝這家的單價",
-      "❌＝KOCA 上架、⭕＝賣貨便上架、✅＝已賣掉",
+      `${r.koca[0]}＝KOCA 上架、${r.myship[0]}＝賣貨便上架、${r.sold[0]}＝已賣掉`,
       "同一個系列可以不寫第一行，會記在上一次的系列",
       "",
-      "沒買到：QQ 醫生師傅沒買到（*2＝砍兩隻）",
-      "代購退錢：QQ 已退款500",
+      `沒買到：QQ 醫生師傅${r.cut[0]}（*2＝砍兩隻）`,
+      `代購退錢：QQ ${r.refund[0]}500`,
       "",
-      "查庫存：庫存／庫存 系列名／庫存 角色名",
+      "查庫存：庫存／ANA 庫存／醫生兔兔 庫存",
     ].join("\n"),
     quick: [{ label: "庫存", text: "庫存" }],
   };
@@ -337,7 +341,8 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
   const pv = await previewLedger(t, { categoryId: catId, text: p.text, seriesFirst: p.seriesFirst });
   if (!pv.lines.length) {
     await del(t, `linebot:pending:${ev.lineUserId}`);
-    return [{ ...help(""), text: `看不懂要記什麼。\n\n${help("").text}` }];
+    const h = help("", await getLedgerRules(t));
+    return [{ ...h, text: `看不懂要記什麼。\n\n${h.text}` }];
   }
   const bad = pv.lines.find((l) => l.noAgent);
   if (bad) {
@@ -465,36 +470,56 @@ function summary(catName: string, lines: ResolvedLine[], picks: Record<string, s
 // ── 查庫存（只看自己的） ──
 
 type Char = Awaited<ReturnType<typeof ledgerView>>["chars"][number];
-const charLine = (c: Char) => {
-  const tags = [c.koca ? `KOCA ${c.koca}` : "", c.myship ? `賣貨便 ${c.myship}` : "", c.sold ? `已賣 ${c.sold}` : ""].filter(Boolean);
-  return `${c.name} 剩${c.left}${tags.length ? `（${tags.join("、")}）` : ""}`;
-};
+const charLine = (c: Char) => `${c.name} 庫存${c.left}${detail(c) ? `（${detail(c)}）` : ""}`;
 
-async function seriesBlock(t: Tx, owner: string, c: Cat, onlyLeft: boolean) {
-  const v = await ledgerView(t, { categoryId: c.id, owner });
-  const chars = onlyLeft ? v.chars.filter((x) => x.left > 0 || x.koca > 0 || x.myship > 0) : v.chars;
-  const left = v.chars.reduce((a, x) => a + x.left, 0);
-  const head = `【${c.name}】剩 ${left} 隻${v.totals.due > 0 ? `　還要轉 ${nt(v.totals.due)}` : ""}`;
-  const body: Record<string, unknown>[] = [];
-  for (const x of chars) {
-    const tags = [x.koca ? `KOCA ${x.koca}` : "", x.myship ? `賣貨便 ${x.myship}` : "", x.sold ? `已賣 ${x.sold}` : ""].filter(Boolean).join("、");
-    body.push({
-      type: "box",
-      layout: "horizontal",
-      spacing: "md",
-      contents: [
-        { type: "text", wrap: true, flex: 5, size: "sm", color: INK, contents: [{ type: "span", text: x.name }, ...(tags ? [{ type: "span", text: `　${tags}`, size: "xs", color: MUTE }] : [])] },
-        tx_(`剩 ${x.left}`, { flex: 2, align: "end", wrap: false, weight: "bold", color: x.left > 0 ? INK : MUTE }),
-      ],
-    });
+/** 角色名稱去掉前面的系列名（「ANA小桃 吊娃」→「小桃 吊娃」），卡片才不會擠 */
+function shortName(name: string, series: string) {
+  const n = name.trim();
+  for (const p of [series, series.replace(/\s*[(（].*?[)）]\s*/g, " ").trim(), series.split(/\s+/)[0]]) {
+    if (p && p.length >= 2 && n.toLowerCase().startsWith(p.toLowerCase()) && n.length > p.length + 1) return n.slice(p.length).trim();
   }
-  if (!chars.length) body.push(tx_("都賣完或上架了", { color: MUTE }));
+  return n;
+}
+
+/** 一個角色的小字：在哪個平台賣了幾隻（KOCA 2 / 賣貨便 2） */
+const detail = (x: Char) =>
+  Object.entries(x.soldBy)
+    .sort((a, b) => b[1] - a[1])
+    .map(([ch, n]) => `${ch} ${n}`)
+    .join(" / ");
+
+/** 庫存卡的每一行：角色＋右邊「庫存 N」（跟 APP 庫存頁一樣），下面一行小字 */
+function stockRows(chars0: Char[], series: string | null) {
+  // 只列還有庫存的，庫存 0 的不列（避免太亂）
+  const chars = chars0.filter((x) => x.left > 0);
+  const rows = chars.map((x) => ({
+    type: "box",
+    layout: "vertical",
+    margin: "md",
+    contents: [
+      pair(series ? shortName(x.name, series) : x.name, `庫存 ${x.left}`, {}, { weight: "bold", color: x.left > 0 ? INK : x.left < 0 ? BAD : MUTE }),
+      ...(detail(x) ? [tx_(detail(x), { size: "xs", color: MUTE })] : []),
+    ],
+  }));
+  return [...rows.slice(0, 30), ...(rows.length > 30 ? [tx_(`……還有 ${rows.length - 30} 個角色，打開 APP 看`, { size: "xs", color: MUTE })] : [])];
+}
+
+const sum = (cs: Char[], f: (c: Char) => number) => cs.reduce((a, c) => a + f(c), 0);
+const totalsLine = (cs: Char[]) => `庫存 ${sum(cs, (c) => Math.max(0, c.left))}・客人訂 ${sum(cs, (c) => c.demand)}`;
+
+async function seriesBlock(t: Tx, owner: string, c: Cat) {
+  const v = await ledgerView(t, { categoryId: c.id, owner });
+  const chars = v.chars;
+  const left = sum(chars, (x) => Math.max(0, x.left));
+  const head = `【${c.name}】${totalsLine(chars)}${v.totals.due > 0 ? `　還要轉 ${nt(v.totals.due)}` : ""}`;
+  const body: Record<string, unknown>[] = [tx_(totalsLine(chars), { size: "xs", color: INK, weight: "bold" }), sep("sm")];
+  body.push(...(left > 0 ? stockRows(chars, c.name) : [tx_("沒有庫存了", { color: MUTE })]));
   if (v.totals.due > 0) {
     body.push(sep());
     body.push(pair(`還要轉：${v.totals.dueAgents.join("、")}`, `NT$ ${nt(v.totals.due)}`, { size: "xs", color: MUTE }, { weight: "bold", color: ROSE }));
   }
-  const card = bubble("庫存", `${c.name}｜剩 ${left} 隻`, body);
-  return { text: [head, ...(chars.length ? chars.map(charLine) : ["（都賣完或上架了）"])].join("\n"), left, card };
+  const card = bubble("庫存", `${c.name}｜庫存 ${left}`, body);
+  return { text: [head, ...chars.filter((x) => x.left > 0).map(charLine)].join("\n"), left, card };
 }
 
 async function stock(t: Tx, owner: string, q: string, page: number, catId?: string): Promise<BotMessage[]> {
@@ -503,21 +528,26 @@ async function stock(t: Tx, owner: string, q: string, page: number, catId?: stri
   if (catId) {
     const c = mine.find((x) => x.id === catId) ?? (await t.category.findUnique({ where: { id: catId }, select: { id: true, name: true } }));
     if (!c) return [{ text: "找不到這個系列。" }];
-    const b = await seriesBlock(t, owner, c, false);
+    const b = await seriesBlock(t, owner, c);
     return [{ text: b.text, flex: b.card }];
   }
   if (!q) {
     // 全部系列，一次 4 個
-    const slice = mine.slice(page * PAGE, page * PAGE + PAGE);
-    const blocks = [];
-    for (const c of slice) blocks.push(await seriesBlock(t, owner, c, true));
-    const more = mine.length > (page + 1) * PAGE;
-    return [{ text: `${blocks.map((b) => b.text).join("\n\n")}${more ? `\n\n（還有 ${mine.length - (page + 1) * PAGE} 個系列）` : ""}`, flex: { type: "carousel", contents: blocks.map((b) => b.card) }, quick: more ? [{ label: "看更多系列", data: `stock|p|${page + 1}` }] : undefined }];
+    // 沒有庫存的系列不列
+    const all = [];
+    for (const c of mine) {
+      const b = await seriesBlock(t, owner, c);
+      if (b.left > 0) all.push(b);
+    }
+    if (!all.length) return [{ text: "目前都沒有庫存。" }];
+    const blocks = all.slice(page * PAGE, page * PAGE + PAGE);
+    const more = all.length > (page + 1) * PAGE;
+    return [{ text: `${blocks.map((b) => b.text).join("\n\n")}${more ? `\n\n（還有 ${all.length - (page + 1) * PAGE} 個系列）` : ""}`, flex: { type: "carousel", contents: blocks.map((b) => b.card) }, quick: more ? [{ label: "看更多系列", data: `stock|p|${page + 1}` }] : undefined }];
   }
   // 「庫存 系列」或「庫存 角色」或「庫存 系列 角色」
   const hit = matchCats(mine, q);
   if (hit.length === 1) {
-    const b = await seriesBlock(t, owner, hit[0], false);
+    const b = await seriesBlock(t, owner, hit[0]);
     return [{ text: b.text, flex: b.card }];
   }
   if (hit.length > 1) return [{ text: `「${q}」對到好幾個系列，看哪一個？`, quick: hit.slice(0, 13).map((c) => ({ label: c.name, data: `stock|c|${c.id}` })) }];
@@ -536,17 +566,14 @@ async function stock(t: Tx, owner: string, q: string, page: number, catId?: stri
   const body: Record<string, unknown>[] = [];
   for (const c of scope) {
     const v = await ledgerView(t, { categoryId: c.id, owner });
-    const hits = v.chars.filter((x) => k && normalizeKey(x.name).includes(k));
+    const hits = v.chars.filter((x) => k && normalizeKey(x.name).includes(k) && x.left > 0);
     if (!hits.length) continue;
-    if (body.length) body.push(sep());
-    body.push(tx_(c.name, { size: "xs", color: MUTE }));
-    for (const x of hits) {
-      out.push(`${c.name}：${charLine(x)}`);
-      const tags = [x.koca ? `KOCA ${x.koca}` : "", x.myship ? `賣貨便 ${x.myship}` : "", x.sold ? `已賣 ${x.sold}` : ""].filter(Boolean).join("、");
-      body.push(pair(`${x.name}${tags ? `（${tags}）` : ""}`, `剩 ${x.left}`, {}, { weight: "bold" }));
-    }
+    if (body.length) body.push(sep("lg"));
+    body.push(tx_(c.name, { size: "xs", color: MUTE, weight: "bold" }));
+    for (const x of hits) out.push(`${c.name}：${charLine(x)}`);
+    body.push(...stockRows(hits, c.name));
   }
-  if (!out.length) return [{ text: `找不到「${q}」。可以傳「庫存」看全部。` }];
+  if (!out.length) return [{ text: `「${q}」沒有庫存，或找不到。可以傳「庫存」看全部。` }];
   return [{ text: `「${who}」\n${out.join("\n")}`, flex: bubble("庫存", `「${who}」`, body) }];
 }
 
