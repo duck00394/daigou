@@ -139,9 +139,9 @@ describe("LINE 記帳機器人：庫存寫法、改記帳寫法", () => {
     await send("U1", "診所系列\nQQ 醫生兔兔*2 ✅醫生師傅 已轉1620");
     for (const q of ["診所 庫存", "診所庫存", "庫存診所"]) {
       const r = first(await send("U1", q));
-      expect(r.text).toContain("【診所系列】庫存 2・客人訂 1");
-      expect(r.text).not.toContain("醫生師傅"); // 庫存 0 的不列
-      expect(JSON.stringify(r.flex)).toContain("客人訂");
+      expect(r.text).toContain("【診所系列】庫存 2・客訂 1・未確認 0");
+      expect(r.text).toContain("醫生師傅 庫存0・客訂1"); // 有客訂的照樣列
+      expect(JSON.stringify(r.flex)).toContain("未確認");
     }
     // 改寫法：⭐＝KOCA 上架、「匯了」＝已轉、「沒貨」＝沒買到
     const { setLedgerRules } = await import("@/server/services/ledger");
@@ -201,5 +201,81 @@ describe("LINE 記帳機器人：系列在上、代購在下", () => {
     const e = first(await tap("U1", "pick|all|new"));
     expect(e.text).toContain("記好了：夏日祭");
     expect(e.text).toContain("小熊屋");
+  });
+});
+
+describe("LINE 記帳機器人：跟代購對完", () => {
+  it("YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便 → 匯款 4402、還要轉 20", async () => {
+    await bindAs("U1", jing);
+    const store = await tx(async (t) => (await saveCategory(t, actor, null, { name: "本舖 鎌倉店" })).id);
+    first(await send("U1", "本舖 鎌倉店\nYUANS\n鎌倉大佛 792/只 吉伊*1+兔兔*1+栗子*2\n繡球花頭 726/只 吉伊*2+小八*1+兔兔*2"));
+    first(await tap("U1", "pick|all|new"));
+    // 「兔兔」對到兩個：不猜
+    expect(first(await send("U1", "本舖 鎌倉店\nYUANS 兔兔全砍")).text).toContain("對到好幾個");
+    const r = first(await send("U1", "本舖 鎌倉店\nYUANS 大佛兔兔+栗子全砍 ，其餘已匯款，留20賣貨便"));
+    expect(r.text).toContain("已買到：鎌倉大佛 吉伊×1、繡球花頭 吉伊×2、繡球花頭 小八×1、繡球花頭 兔兔×2");
+    expect(r.text).toContain("未買到：鎌倉大佛 兔兔×1、鎌倉大佛 栗子×2");
+    expect(r.text).toContain("應付 4,422\n已轉帳 4,402\n應付賣貨便 20");
+    const v = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    expect([v.rows[0].total, v.rows[0].paid]).toEqual([4422, 4402]);
+    // 復原
+    const undo = /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(r.flex))![1];
+    expect(first(await tap("U1", undo)).text).toContain("復原了");
+    const w = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    expect([w.rows[0].total, w.rows[0].paid]).toEqual([6798, 0]);
+    // 對完了：沒買到以外的算一定到（APP 建的團原本是「不一定」）
+    await prisma.purchaseBatchItem.updateMany({ data: { confirmedQty: 0 } });
+    first(await send("U1", "本舖 鎌倉店\nYUANS 栗子全砍，其餘已匯款"));
+    const z = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    expect(z.chars.find((c) => c.name === "繡球花頭 兔兔")).toMatchObject({ sure: 2, unsure: 0, left: 2 });
+    expect(await checkIntegrity(prisma)).toEqual([]);
+  });
+});
+
+describe("LINE 記帳機器人：直接說賣出／上架", () => {
+  it("鎌倉\\n大佛兔兔*2+繡球花兔兔*1 koca賣出；復原", async () => {
+    await bindAs("U1", jing);
+    const store = await tx(async (t) => (await saveCategory(t, actor, null, { name: "本舖 鎌倉店" })).id);
+    first(await send("U1", "本舖 鎌倉店\nYUANS\n鎌倉大佛 792/只 吉伊*1+兔兔*2\n繡球花頭 726/只 兔兔*2"));
+    first(await tap("U1", "pick|all|new"));
+    first(await send("U1", "鎌倉\n繡球花兔兔*1 koca上架"));
+    let v = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    expect(v.chars.find((c) => c.name === "繡球花頭 兔兔")?.koca).toBe(1);
+    const r = first(await send("U1", "鎌倉\n大佛兔兔*2+繡球花兔兔*1 koca賣出"));
+    expect(r.text).toBe("鎌倉大佛 兔兔×2 KOCA 賣出；庫存0 客訂2 未確認0\n繡球花頭 兔兔×1 KOCA 賣出；庫存1 客訂1 未確認0");
+    v = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    const rab = v.chars.find((c) => c.name === "繡球花頭 兔兔")!;
+    expect([rab.koca, rab.sold, v.chars.find((c) => c.name === "鎌倉大佛 兔兔")!.sold]).toEqual([0, 1, 2]);
+    expect(first(await send("U1", "鎌倉\n兔兔*1 koca賣出")).text).toContain("對到好幾個");
+    expect(first(await send("U1", "鎌倉\n大佛兔兔*1 koca賣出")).text).toContain("只能改 0 隻");
+    // 復原：賣出改回來，上架的那隻回到上架
+    const undo = /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(r.flex))![1];
+    first(await tap("U1", undo));
+    v = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    const rab2 = v.chars.find((c) => c.name === "繡球花頭 兔兔")!;
+    expect([rab2.koca, rab2.sold, v.chars.find((c) => c.name === "鎌倉大佛 兔兔")!.sold]).toEqual([1, 0, 0]);
+    expect(await checkIntegrity(prisma)).toEqual([]);
+  });
+});
+
+describe("LINE 記帳機器人：賣出算賺多少、系列賺多少", () => {
+  it("賣 鎌倉吉伊大佛 *1 $900 koca → 成本、賺；鎌倉 賺多少", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => saveCategory(t, actor, null, { name: "本舖 鎌倉店" }));
+    first(await send("U1", "診所系列\n別家 醫生兔兔 已轉540")); // 先有別的系列：沒寫系列時要找對系列
+    first(await send("U1", "本舖 鎌倉店\nYUANS\n鎌倉大佛 726/只 吉伊*1+兔兔*1\n繡球花頭 600/只 吉伊*1"));
+    first(await tap("U1", "pick|all|new"));
+    const r = first(await send("U1", "賣 鎌倉吉伊大佛 *1 $900 koca"));
+    expect(r.text).toBe("鎌倉大佛 吉伊×1 KOCA 賣出；成本726（平均一隻 726） 賺174；庫存0 客訂1 未確認0");
+    const all = await send("U1", "賣 鎌倉兔兔大佛 *1 $900 koca");
+    expect(all!.length).toBe(2); // 第二則：這系列全部庫存
+    expect(all![1].text).toContain("【本舖 鎌倉店】庫存");
+    // 兩團成本不一樣：用平均成本
+    first(await send("U1", "本舖 鎌倉店\n星願\n繡球花頭 800/只 吉伊*1"));
+    const r2 = first(await send("U1", "賣 鎌倉繡球花頭吉伊*1 $1000 koca"));
+    expect(r2.text).toContain("成本700（平均一隻 700） 賺300");
+    const p = first(await send("U1", "鎌倉 成本&賺多少"));
+    expect(p.text).toContain("【本舖 鎌倉店】預估總共賺");
+    expect(JSON.stringify(p.flex)).toContain("一隻賺");
   });
 });

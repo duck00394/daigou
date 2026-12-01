@@ -502,14 +502,22 @@ async function findCutItem(t: Tx, owner: string | null, agent: string, text: str
   const mine = bs.filter((b) => normalizeKey(b.supplierRef?.name ?? b.supplier ?? "") === ak);
   const k = normalizeKey(text);
   const names = new Set<string>();
+  const exact: CutHit[] = [];
+  const near: CutHit[] = [];
   for (const b of mine)
     for (const i of b.items) {
       if (i.qty - i.cancelledQty <= 0) continue;
       names.add(i.product.name);
       const keys = [normalizeKey(i.product.name), ...i.product.aliases.map((a) => a.normalized)];
-      if (keys.includes(k) || (k.length >= 2 && keys.some((x) => x.includes(k)))) return { hit: { batchItemId: i.id, batchId: b.id, agent: b.supplierRef?.name ?? b.supplier ?? agent, name: i.product.name, qty: i.qty - i.cancelledQty, categoryId: b.categoryId }, candidates: [] };
+      const h = { batchItemId: i.id, batchId: b.id, agent: b.supplierRef?.name ?? b.supplier ?? agent, name: i.product.name, qty: i.qty - i.cancelledQty, categoryId: b.categoryId };
+      if (keys.includes(k)) exact.push(h);
+      else if (k.length >= 2 && keys.some((x) => x.includes(k))) near.push(h);
     }
-  return { hit: null, candidates: mine.length ? [...names] : [] };
+  const pick = exact.length ? exact : near;
+  const products = [...new Set(pick.map((h) => h.name))];
+  // 「兔兔」同時對到「鎌倉大佛 兔兔」「繡球花頭 兔兔」：不猜，請寫清楚
+  if (products.length > 1) throw new BizError(`「${text}」對到好幾個：${products.join("、")}，請寫清楚是哪一個（例：大佛${text}）`);
+  return { hit: pick[0] ?? null, candidates: pick.length ? [] : mine.length ? [...names] : [] };
 }
 
 /** 沒買到：砍掉這一項 qty 隻（上架、已賣多出來的一起取消）；回傳給復原用的資料 */
@@ -593,5 +601,194 @@ export async function unrefundLedger(t: Tx, actor: Actor, parts: { batchId: stri
     if (!b) continue;
     await t.purchaseBatch.update({ where: { id: p.batchId }, data: { refundedTwd: Math.max(0, b.refundedTwd - p.amount) } });
     await audit(t, actor, "batch.refund.undo", "PurchaseBatch", p.batchId, { amount: p.amount });
+  }
+}
+
+/**
+ * 跟代購對完：砍掉沒買到的、其餘的匯款、留一點走賣貨便
+ * 例：「YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便」
+ */
+export async function settleLedger(
+  t: Tx,
+  actor: Actor,
+  input: { owner: string | null; agent: string; categoryId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; reserveNote: string | null; idemKey: string },
+) {
+  // 改之前每一項「對單買到幾件」：復原時改回去
+  const ak0 = normalizeKey(input.agent);
+  const snapItems = (await t.purchaseBatchItem.findMany({
+    where: { batch: { status: { not: "CANCELLED" }, ...(input.owner ? { orderedById: input.owner } : {}), ...(input.categoryId ? { categoryId: input.categoryId } : {}) } },
+    select: { id: true, confirmedQty: true, batch: { select: { supplier: true, supplierRef: { select: { name: true } } } } },
+  })).filter((i) => normalizeKey(i.batch.supplierRef?.name ?? i.batch.supplier ?? "") === ak0);
+  const done = input.cuts.length ? (await cutLedger(t, actor, { owner: input.owner, agent: input.agent, items: input.cuts, categoryId: input.categoryId })).done : [];
+  const ak = normalizeKey(input.agent);
+  const bs = (
+    await t.purchaseBatch.findMany({
+      where: { status: { not: "CANCELLED" }, ...(input.owner ? { orderedById: input.owner } : {}), ...(input.categoryId ? { categoryId: input.categoryId } : {}) },
+      orderBy: { createdAt: "asc" },
+      select: { id: true, notes: true, categoryId: true, supplier: true, supplierRef: { select: { name: true } } },
+    })
+  ).filter((b) => normalizeKey(b.supplierRef?.name ?? b.supplier ?? "") === ak);
+  if (!bs.length) throw new BizError(`找不到跟「${input.agent}」買的紀錄`);
+  // 有砍的團優先；沒砍就算這個代購在這系列的全部團
+  const ids = done.length ? [...new Set(done.map((d) => d.batchId))] : bs.map((b) => b.id);
+  // 對完了：除了砍掉的，其他都算買到（一定到），不用再去對單
+  const confirmed = snapItems.map((i) => ({ id: i.id, from: i.confirmedQty }));
+  for (const i of await t.purchaseBatchItem.findMany({ where: { batchId: { in: ids } }, select: { id: true, qty: true, cancelledQty: true, confirmedQty: true } })) {
+    const want = Math.max(0, i.qty - i.cancelledQty);
+    if (i.confirmedQty < want) await t.purchaseBatchItem.update({ where: { id: i.id }, data: { confirmedQty: want } });
+  }
+  const before = await agentMoney(t, ids);
+  const payIds: string[] = [];
+  const amount = Math.max(0, input.payAmount ?? (input.payRest ? before.due - input.reserve : 0));
+  if (amount > 0) {
+    const pay = await batchPaySummary(t, ids);
+    let left = amount;
+    for (const id of ids) {
+      const due = pay.get(id)?.dueTwd ?? 0;
+      if (left <= 0) break;
+      const a = id === ids[ids.length - 1] ? left : Math.min(left, due);
+      if (a <= 0) continue;
+      const p = await addSupplierPayment(t, actor, { batchId: id, paidById: input.owner, paidAt: new Date(), amount: a, currency: "TWD", note: `${LEDGER_TAG}：其餘匯款`, dedupeKey: `settle:${input.idemKey}:${id}` });
+      payIds.push(p.payment.id);
+      left -= a;
+    }
+  }
+  if (input.reserve > 0 && input.reserveNote) {
+    const b = bs.find((x) => x.id === ids[ids.length - 1]);
+    if (b) await t.purchaseBatch.update({ where: { id: b.id }, data: { notes: [b.notes, `留 ${input.reserve} 走${input.reserveNote}`].filter(Boolean).join("\n") } });
+  }
+  const after = await agentMoney(t, ids);
+  // 已買到（砍完剩下的）
+  const items = await t.purchaseBatchItem.findMany({ where: { batchId: { in: ids } }, orderBy: { createdAt: "asc" }, select: { qty: true, cancelledQty: true, estUnitCost: true, actualUnitCost: true, product: { select: { name: true } } } });
+  const bought = items.filter((i) => i.qty - i.cancelledQty > 0).map((i) => ({ name: i.product.name, qty: i.qty - i.cancelledQty, price: i.actualUnitCost ?? i.estUnitCost }));
+  return { done, bought, confirmed, paid: amount > 0 ? amount : 0, payIds, money: after, categoryId: bs[0].categoryId, agent: bs[0].supplierRef?.name ?? bs[0].supplier ?? input.agent };
+}
+
+export async function unsettleLedger(t: Tx, actor: Actor, input: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[] }) {
+  const { voidSupplierPayment } = await import("./supplier-payments");
+  for (const id of input.payIds) await voidSupplierPayment(t, actor, id, "採購帳復原");
+  await uncutLedger(t, actor, input.done);
+  // 改回原本對單的狀態（恢復砍單會把加回來的算買到，這裡一起改回去）
+  for (const c of input.confirmed ?? []) await t.purchaseBatchItem.update({ where: { id: c.id }, data: { confirmedQty: c.from } });
+}
+
+// ── 不分代購，直接說哪幾隻賣掉／上架：「大佛兔兔*2+繡球花兔兔*1 koca賣出」 ──
+
+/** 「繡球花兔兔」也對得到「繡球花頭 兔兔」：字照順序都有出現 */
+const subseq = (q: string, k: string) => {
+  let i = 0;
+  for (const ch of k) if (ch === q[i]) i++;
+  return i === q.length;
+};
+
+type MarkSnap = { batchItemId: string; productId: string; categoryId: string | null; koca: number; myship: number; sold: number };
+
+export async function markLedger(
+  t: Tx,
+  actor: Actor,
+  input: { owner: string | null; categoryId: string | null; items: { text: string; qty: number }[]; to: Status; channel: Channel | null; price: number | null },
+) {
+  const bs = await t.purchaseBatch.findMany({
+    where: { status: { not: "CANCELLED" }, ...(input.owner ? { orderedById: input.owner } : {}), ...(input.categoryId ? { categoryId: input.categoryId } : {}) },
+    orderBy: { createdAt: "asc" },
+    select: { categoryId: true, category: { select: { name: true } }, items: { orderBy: { createdAt: "asc" }, select: { id: true, qty: true, cancelledQty: true, productId: true, product: { select: { name: true, aliases: { select: { normalized: true } } } } } } },
+  });
+  const rows = bs.flatMap((b) =>
+    b.items
+      .filter((i) => i.qty - i.cancelledQty > 0)
+      .map((i) => ({ ...i, categoryId: b.categoryId, catName: b.category?.name ?? "", active: i.qty - i.cancelledQty, keys: [normalizeKey(i.product.name), ...i.product.aliases.map((a) => a.normalized)], bag: normalizeKey(`${b.category?.name ?? ""}${i.product.name}`) })),
+  );
+  const marksOf = async (ids: string[]) => {
+    const ms = ids.length ? await t.orderItem.findMany({ where: { notes: { in: ids.map(itemNote) }, order: { cancelledAt: null } }, select: { notes: true, qty: true, cancelledQtyCache: true, order: { select: { confirmation: true, salesChannel: true } } } }) : [];
+    const out = new Map<string, { koca: number; myship: number; sold: number }>();
+    for (const id of ids) out.set(id, { koca: 0, myship: 0, sold: 0 });
+    for (const m of ms) {
+      const id = m.notes!.slice("ledger:".length);
+      const v = out.get(id)!;
+      const q = m.qty - m.cancelledQtyCache;
+      if (q <= 0) continue;
+      if (m.order.confirmation !== "PENDING") v.sold += q;
+      else if (channelOf(m.order.salesChannel) === "賣貨便") v.myship += q;
+      else v.koca += q;
+    }
+    return out;
+  };
+  const marks = await marksOf(rows.map((r) => r.id));
+  const snaps: MarkSnap[] = [];
+  const done: { name: string; qty: number; productId: string; categoryId: string | null }[] = [];
+  const target: Channel = input.channel ?? (input.to === "myship" ? "賣貨便" : "KOCA");
+  for (const it of input.items) {
+    const k = normalizeKey(it.text);
+    if (!k) continue;
+    // 「鎌倉吉伊大佛」：字順序亂、前面加系列名也可以（打的字都在「系列＋角色名」裡，角色名的字也都有打到）
+    const bagHit = (r: (typeof rows)[number]) => k.length >= 3 && [...k].every((ch) => r.bag.includes(ch)) && [...normalizeKey(r.product.name)].every((ch) => k.includes(ch));
+    const tiers = [rows.filter((r) => r.keys.includes(k)), rows.filter((r) => k.length >= 2 && r.keys.some((x) => x.includes(k))), rows.filter((r) => k.length >= 2 && r.keys.some((x) => subseq(k, x))), rows.filter(bagHit)];
+    const hits = tiers.find((x) => x.length) ?? [];
+    const pids = [...new Set(hits.map((h) => h.productId))];
+    const names = [...new Set(hits.map((h) => h.product.name))];
+    if (!hits.length) throw new BizError(`找不到「${it.text}」`);
+    if (pids.length > 1) {
+      // 同名的在不同系列：寫出系列，請加系列名稱
+      const label = pids.map((id) => {
+        const h = hits.find((x) => x.productId === id)!;
+        return names.length > 1 ? h.product.name : `${h.catName} 的 ${h.product.name}`;
+      });
+      throw new BizError(`「${it.text}」對到好幾個：${[...new Set(label)].join("、")}，請寫清楚是哪一個${names.length > 1 ? "" : "（第一行寫系列名稱）"}`);
+    }
+    // 這個角色的每一團：能改幾隻（賣出：先從上架在這個平台的開始）
+    const can = (r: (typeof hits)[number]) => {
+      const m = marks.get(r.id)!;
+      if (input.to === "hand") return m.koca + m.myship + m.sold;
+      if (input.to === "sold") return r.active - m.sold;
+      return r.active - m.sold - (input.to === "koca" ? m.koca : m.myship);
+    };
+    const order = [...hits].sort((a, b) => {
+      if (input.to !== "sold") return 0;
+      const la = target === "賣貨便" ? marks.get(a.id)!.myship : marks.get(a.id)!.koca;
+      const lb = target === "賣貨便" ? marks.get(b.id)!.myship : marks.get(b.id)!.koca;
+      return lb - la;
+    });
+    const total = order.reduce((a, r) => a + can(r), 0);
+    if (total < it.qty) throw new BizError(`「${names[0]}」只能改 ${total} 隻（你寫 ${it.qty} 隻）`);
+    let left = it.qty;
+    for (const r of order) {
+      if (left <= 0) break;
+      const q = Math.min(left, can(r));
+      if (q <= 0) continue;
+      const m = marks.get(r.id)!;
+      if (!snaps.some((s) => s.batchItemId === r.id)) snaps.push({ batchItemId: r.id, productId: r.productId, categoryId: r.categoryId, ...m });
+      await setStatus(t, actor, { owner: input.owner, batchItemId: r.id, productId: r.productId, qty: q, to: input.to, price: input.price, categoryId: r.categoryId, channel: input.to === "sold" ? (input.channel ?? null) : null });
+      left -= q;
+    }
+    done.push({ name: names[0], qty: it.qty, productId: hits[0].productId, categoryId: hits[0].categoryId });
+  }
+  // 沒指定系列時：用對到的那隻的系列
+  return { done, snaps, categoryId: input.categoryId ?? done[0]?.categoryId ?? null };
+}
+
+/** 復原：改回原本的上架／已賣數量（只動多出來、少掉的，原本就賣掉的不碰） */
+export async function unmarkLedger(t: Tx, actor: Actor, owner: string | null, snaps: MarkSnap[]) {
+  for (const s of snaps) {
+    const rows = await t.orderItem.findMany({
+      where: { notes: itemNote(s.batchItemId), order: { cancelledAt: null } },
+      select: { id: true, qty: true, cancelledQtyCache: true, shippedQtyCache: true, order: { select: { confirmation: true, salesChannel: true, updatedAt: true } } },
+      orderBy: { order: { updatedAt: "desc" } },
+    });
+    const live = (r: (typeof rows)[number]) => Math.max(0, r.qty - r.cancelledQtyCache - r.shippedQtyCache);
+    const kind = (r: (typeof rows)[number]) => (r.order.confirmation !== "PENDING" ? "sold" : channelOf(r.order.salesChannel) === "賣貨便" ? "myship" : "koca");
+    const cut = async (k: "sold" | "koca" | "myship", n: number) => {
+      let left = n;
+      for (const r of rows.filter((x) => kind(x) === k)) {
+        if (left <= 0) break;
+        const q = Math.min(left, live(r));
+        if (q <= 0) continue;
+        await cancelItemQty(t, actor, { orderItemId: r.id, qty: q, reason: "採購帳復原", silent: true });
+        left -= q;
+      }
+    };
+    const now = { koca: 0, myship: 0, sold: 0 };
+    for (const r of rows) now[kind(r)] += live(r);
+    for (const k of ["sold", "koca", "myship"] as const) if (now[k] > s[k]) await cut(k, now[k] - s[k]);
+    for (const k of ["koca", "myship"] as const) if (now[k] < s[k]) await setStatus(t, actor, { owner, batchItemId: s.batchItemId, productId: s.productId, qty: s[k] - now[k], to: k, price: null, categoryId: s.categoryId });
   }
 }
