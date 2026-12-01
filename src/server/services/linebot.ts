@@ -586,7 +586,7 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
   }));
   const res = await commitLedger(t, BOT, { categoryId: catId, owner, lines: commit, idemKey: `line:${p.eventId}` });
   await del(t, `linebot:pending:${ev.lineUserId}`);
-  await putJson(t, `linebot:lastcat:${ev.lineUserId}`, { catId });
+  await putJson(t, `linebot:lastcat:${ev.lineUserId}`, { catId, agent: pv.lines[pv.lines.length - 1]?.agent ?? null });
   const undoKey = randomBytes(6).toString("hex");
   await putJson(t, `linebot:undo:${undoKey}`, { ...res, lineUserId: ev.lineUserId, owner });
   const url = `${appUrl}/ledger?cat=${catId}`;
@@ -837,10 +837,29 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
   type Plan = { agent: string; catId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; note: string | null; confirm: boolean; skipped: string[] };
   const plans: Plan[] = [];
   for (const line of body) {
-    const words = line.split(/[\s，,。；;]+/).filter(Boolean);
+    let words = line.split(/[\s，,。；;]+/).filter(Boolean);
+    if (!words.length) return null;
+    // 沒寫代購（「已轉3433 留20賣貨便」）：用剛剛記的那個代購、那個系列
+    const isClause = (w: string) => RESERVE.test(w) || PAYALL.test(w) || REST.test(w) || PAYNUM.test(w) || ALLCUT.test(w);
+    let lineCat0 = catId;
+    if (isClause(words[0])) {
+      const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
+      if (!last?.agent) return [{ text: "要寫是哪個代購，例：小芷 已轉3433 留20賣貨便" }];
+      words = [last.agent, ...words];
+      lineCat0 = lineCat0 ?? last.catId;
+    }
+    // 「診所小芷 已轉…」系列跟代購黏在一起：拆開
+    if (!lineCat0 && !mine.some((x) => normalizeKey(x.name) === normalizeKey(words[0]))) {
+      const w = normalizeKey(words[0]);
+      const c = mine.filter((x) => normalizeKey(x.name).length >= 2 && w.startsWith(normalizeKey(x.name)) && w.length > normalizeKey(x.name).length).sort((a, b) => b.name.length - a.name.length)[0];
+      if (c) {
+        lineCat0 = c.id;
+        words = [words[0].slice(words[0].length - (w.length - normalizeKey(c.name).length)), ...words.slice(1)];
+      }
+    }
     if (words.length < 2) return null;
     let agent = words[0];
-    let lineCat = catId;
+    let lineCat = lineCat0;
     let rest = words.slice(1);
     // 「星願 ANA 已付清…」「ANA 星願 已付清…」：哪一個是系列
     if (!lineCat) {
@@ -926,13 +945,15 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
     }
   }
   const settles: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }[] = [];
-  const cards: { agent: string; body: Record<string, unknown>[] }[] = [];
+  const cards: { agent: string; series: string; body: Record<string, unknown>[] }[] = [];
   const texts: string[] = [];
   let cat: string | null = catId;
   for (const [i, plan] of plans.entries()) {
     const { agent, cuts, payRest, payAmount, reserve, note, skipped } = plan;
     const r = await settleLedger(t, BOT, { owner, agent, categoryId: plan.catId, cuts, payRest, payAmount, reserve, reserveNote: note, confirm: plan.confirm, idemKey: `${ev.eventId}:${i}` });
     cat = cat ?? r.categoryId;
+    // 記住剛剛是哪個代購、哪個系列：下一句只打「已轉…」也知道是誰
+    await putJson(t, `linebot:lastcat:${ev.lineUserId}`, { catId: plan.catId ?? r.categoryId, agent: r.agent });
     settles.push({ done: r.done.map((d) => ({ batchItemId: d.batchItemId, qty: d.qty })), payIds: r.payIds, confirmed: r.confirmed, costIds: r.costIds });
     const m = r.money;
     // 已買到／未買到／應付、已轉帳／應付賣貨便（或還要轉、代購要退、付清）
@@ -952,14 +973,16 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
     else if (m.due > 0) b.push(pair(note && m.due === reserve ? `應付${note}` : "還要轉", `NT$ ${nt(m.due)}`, { weight: "bold" }, { weight: "bold", color: ROSE, size: "md" }));
     else b.push(pair("付清", "", { weight: "bold", color: GOOD }));
     if (skipped.length) b.push({ type: "box", layout: "vertical", backgroundColor: "#F6F0E9", cornerRadius: "8px", paddingAll: "8px", contents: [tx_(`看不懂、沒處理：${skipped.join("、")}`, { size: "xs" })] });
-    texts.push(`${r.agent}\n已買到：${r.bought.map((k) => `${k.name}×${k.qty}`).join("、") || "無"}${r.done.length ? `\n未買到：${r.done.map((d) => `${d.name}×${d.qty}`).join("、")}` : ""}\n應付 ${nt(m.total)}\n已轉帳 ${nt(m.paid)}${m.owed > 0 ? `\n代購要退 ${nt(m.owed)}` : m.due > 0 ? `\n${note && m.due === reserve ? `應付${note}` : "還要轉"} ${nt(m.due)}` : "\n付清"}`);
-    cards.push({ agent: r.agent, body: b });
+    const seriesName = r.catIds.map((id) => mine.find((c) => c.id === id)?.name).filter(Boolean).join("、");
+    texts.push(`${r.agent}（${seriesName}）\n已買到：${r.bought.map((k) => `${k.name}×${k.qty}`).join("、") || "無"}${r.done.length ? `\n未買到：${r.done.map((d) => `${d.name}×${d.qty}`).join("、")}` : ""}\n應付 ${nt(m.total)}\n已轉帳 ${nt(m.paid)}${m.owed > 0 ? `\n代購要退 ${nt(m.owed)}` : m.due > 0 ? `\n${note && m.due === reserve ? `應付${note}` : "還要轉"} ${nt(m.due)}` : "\n付清"}`);
+    cards.push({ agent: r.agent, series: seriesName, body: b });
   }
   const key = randomBytes(6).toString("hex");
   await putJson(t, `linebot:undo:${key}`, { kind: "settle", batchIds: [], orderIds: [], settles, lineUserId: ev.lineUserId, owner });
   const url = `${appUrl}/ledger${cat ? `?cat=${cat}` : ""}`;
   const footer = [linkBtn("復原", { type: "postback", data: `undo|${key}`, displayText: "復原" }), linkBtn("打開 APP 看", { type: "uri", uri: url })];
-  const bubbles = cards.map((c) => bubble("對完了", c.agent, c.body, footer));
+  // 標題寫系列，一眼看得出這筆錢算在哪個系列
+  const bubbles = cards.map((c) => bubble(`對完了・${c.series || "系列"}`, c.agent, c.body, footer));
   return [{ text: texts.join("\n"), flex: bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles } }];
 }
 

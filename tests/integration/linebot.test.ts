@@ -500,3 +500,26 @@ describe("LINE 記帳機器人：已付款未到貨 合併、點進去看", () =
     expect(d.text).toContain("診所 兔兔 ×1");
   });
 });
+
+describe("LINE 記帳機器人：已付款的說法", () => {
+  it("沒寫代購用剛剛那個；系列代購黏在一起也可以", async () => {
+    await bindAs("U1", jing);
+    const cat = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const n of ["醫生師傅", "醫生兔兔"]) await createProduct(t, actor, { name: n, categoryIds: [c] });
+      return c;
+    });
+    first(await send("U1", "診所\n小芷\n醫生師傅+醫生兔兔 各1\n總共$3453"));
+    const a = first(await send("U1", "已轉3433 留20賣貨便"));
+    expect(a.text).toContain("小芷");
+    expect(a.text).toContain("應付 3,453\n已轉帳 3,433\n應付賣貨便 20");
+    let v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v.rows[0].paid).toBe(3433);
+    const undo = /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(a.flex))![1];
+    first(await tap("U1", undo));
+    const b = first(await send("U1", "診所小芷 已付3433 留20賣貨便"));
+    expect(b.text).toContain("應付賣貨便 20");
+    v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v.rows[0].paid).toBe(3433);
+  });
+});

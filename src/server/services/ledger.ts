@@ -209,10 +209,20 @@ function money(line: LedgerLine, items: ResolvedItem[]): Pick<ResolvedLine, "tot
   if (unknown.length && line.total != null) {
     const known = items.filter((i) => i.price != null).reduce((a, i) => a + i.price! * i.qty, 0);
     const q = unknown.reduce((a, i) => a + i.qty, 0);
-    const each = Math.max(0, Math.round((line.total - extra - known) / q));
+    // 平均分（取整數），分不完的零頭一隻一隻加 1 元，加起來剛好等於總額
+    const rest = Math.max(0, line.total - extra - known);
+    const each = Math.floor(rest / q);
+    let left = rest - each * q;
     for (const i of unknown) {
       i.price = each;
       i.priceFrom = "split";
+    }
+    for (const i of [...unknown].sort((a, b) => a.qty - b.qty)) {
+      if (left <= 0) break;
+      if (i.qty <= left) {
+        i.price = each + 1;
+        left -= i.qty;
+      }
     }
   } else if (unknown.length) warnings.push(`${unknown.map((i) => i.text).join("、")} 沒有單價（可以在角色後面直接寫，例：小甲蟲458）`);
   const goods = items.reduce((a, i) => a + (i.price ?? 0) * i.qty, 0);
@@ -719,7 +729,8 @@ export async function settleLedger(
   // 已買到（砍完剩下的）
   const items = await t.purchaseBatchItem.findMany({ where: { batchId: { in: ids } }, orderBy: { createdAt: "asc" }, select: { qty: true, cancelledQty: true, estUnitCost: true, actualUnitCost: true, product: { select: { name: true } } } });
   const bought = items.filter((i) => i.qty - i.cancelledQty > 0).map((i) => ({ name: i.product.name, qty: i.qty - i.cancelledQty, price: i.actualUnitCost ?? i.estUnitCost }));
-  return { done, bought, confirmed, costIds, paid: amount > 0 ? amount : 0, payIds, money: after, categoryId: bs[0].categoryId, agent: bs[0].supplierRef?.name ?? bs[0].supplier ?? input.agent };
+  const catIds = [...new Set(bs.filter((b) => ids.includes(b.id)).map((b) => b.categoryId).filter((x): x is string => !!x))];
+  return { catIds, done, bought, confirmed, costIds, paid: amount > 0 ? amount : 0, payIds, money: after, categoryId: bs[0].categoryId, agent: bs[0].supplierRef?.name ?? bs[0].supplier ?? input.agent };
 }
 
 export async function unsettleLedger(t: Tx, actor: Actor, input: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }) {
@@ -966,5 +977,5 @@ export async function agentOf(t: Tx, typed: string, opts: { owner: string | null
   });
   if (cand.length) throw new AgentAsk(typed, cand.slice(0, 11), !!opts.allowNew);
   if (opts.allowNew) return typed;
-  throw new BizError(`找不到代購「${typed}」`);
+  throw new BizError(`找不到代購「${typed}」。代購名稱要寫在最前面，例：小芷 已轉3433 留20賣貨便（也可以：診所 小芷 已轉3433）`);
 }
