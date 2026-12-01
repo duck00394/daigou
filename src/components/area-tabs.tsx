@@ -23,6 +23,7 @@ export const AREAS = {
     tabs: [
       { href: "/payments", label: "收款與退款", orders: true },
       { href: "/inventory?tab=batches&open=0&pay=due", label: "付代購" },
+      { href: "/ledger", label: "採購帳", hint: "像記事本一行一個代購：買了什麼、轉了多少、KOCA 上架、已賣" },
       { href: "/reconcile", label: "對單" },
       { href: "/sales", label: "賺多少" },
       { href: "/operators", label: "經營者對帳" },

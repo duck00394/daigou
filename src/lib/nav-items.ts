@@ -19,6 +19,7 @@ export const NAV: NavItem[] = [
   { href: "/sell", label: "賣給客人", group: "客人訂購", daily: true, hint: "選系列、填數量，沒貨記預訂" },
   // 帳務管理：錢進錢出
   { href: "/payments", label: "收款與退款", group: "帳務管理", orders: true, hint: "客人付了多少、要退多少" },
+  { href: "/ledger", label: "採購帳", group: "帳務管理", hint: "像記事本一行一個代購：買了什麼、轉了多少、KOCA 上架、已賣" },
   { href: "/reconcile", label: "對單", group: "帳務管理", hint: "跟代購確認買到多少、砍了哪些、要退多少" },
   { href: "/inventory?tab=batches&open=0&pay=due", label: "付代購", group: "帳務管理", hint: "還沒付清的團，每一團還要付多少" },
   { href: "/sales", label: "賺多少", group: "帳務管理", hint: "照系列看已出貨＋預訂賺多少" },

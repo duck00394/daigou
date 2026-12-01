@@ -16,6 +16,8 @@ import { formatRate } from "@/lib/money";
 import { ShippingMethods } from "./shipping";
 import { ModePicker } from "@/components/mode";
 import { listShippingMethods } from "@/server/services/shipping-methods";
+import { listBindings } from "@/server/services/linebot";
+import { LineBotBind } from "./line-bot";
 
 export const metadata = { title: "匯出、備份與設定" };
 
@@ -51,6 +53,8 @@ export default async function Settings() {
   const me = await getMe();
   const pins = await getNavPins(prisma, me);
   const meName = me ? (operators.find((o) => o.id === me)?.name ?? null) : null;
+  const bindings = me ? await tx((t) => listBindings(t, me)) : [];
+  const botOn = !!(process.env.LINE_BOT_CHANNEL_SECRET?.trim() && process.env.LINE_BOT_ACCESS_TOKEN?.trim());
   return (
     <div className="space-y-6">
       <PageHeader title="匯出、備份與設定" />
@@ -85,6 +89,9 @@ export default async function Settings() {
           </Section>
           <Section title="常用頁面">
             <NavPins pins={pins} ordersOn={ordersOn} meName={meName} />
+          </Section>
+          <Section title="LINE 記帳機器人">
+            <LineBotBind meName={meName} bindings={bindings.map((b) => ({ lineUserId: b.lineUserId, name: b.name }))} configured={botOn} />
           </Section>
         </div>
       </section>
