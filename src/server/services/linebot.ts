@@ -67,10 +67,13 @@ const pair = (l: string, r: string, lo: Record<string, unknown> = {}, ro: Record
   contents: [tx_(l, { flex: 5, ...lo }), tx_(r, { flex: 3, align: "end", wrap: false, ...ro })],
 });
 const sep = (margin = "md") => ({ type: "separator", margin });
-function bubble(eyebrow: string, title: string, body: Record<string, unknown>[], footer?: Record<string, unknown>[]) {
+/** 表格一行有底色、一行沒有，橫著對數字比較不會看錯行 */
+const zebra = (i: number) => ({ margin: "none", paddingTop: "7px", paddingBottom: "7px", paddingStart: "6px", paddingEnd: "6px", cornerRadius: "6px", ...(i % 2 === 0 ? { backgroundColor: "#F7EEF0" } : {}) });
+const headPad = { paddingStart: "6px", paddingEnd: "6px" };
+function bubble(eyebrow: string, title: string, body: Record<string, unknown>[], footer?: Record<string, unknown>[], size: "mega" | "giga" = "mega") {
   return {
     type: "bubble",
-    size: "mega",
+    size,
     header: { type: "box", layout: "vertical", backgroundColor: ROSE, paddingAll: "14px", contents: [tx_(eyebrow, { size: "xxs", color: "#FFFFFF" }), tx_(title, { size: "lg", weight: "bold", color: "#FFFFFF" })] },
     body: { type: "box", layout: "vertical", spacing: "sm", contents: body },
     ...(footer?.length ? { footer: { type: "box", layout: "horizontal", spacing: "sm", contents: footer } } : {}),
@@ -202,6 +205,9 @@ export async function handleEvent(t: Tx, ev: BotEvent, appUrl: string): Promise<
       return [{ text: "好，剛剛那筆不記了。" }];
     }
     // 「庫存」「庫存 ANA」「ANA 庫存」「ANA庫存」
+    // 總結：「總結」看全部系列，「鎌倉 總結」看一個系列
+    const sum0 = text.match(/^(?:總結|總覽|結算|摘要)\s*(.*)$/s) ?? text.match(/^(.+?)\s*(?:的)?(?:總結|總覽|結算|摘要)$/s);
+    if (sum0) return await summary0(t, owner, (sum0[1] ?? "").trim(), appUrl);
     const sm = text.match(/^(?:查)?庫存\s*(.*)$/s) ?? text.match(/^(.+?)\s*(?:的)?庫存$/s);
     if (sm) return await stock(t, owner, (sm[1] ?? "").trim(), 0);
     // 跟代購對完：「YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便」（上面可以加一行系列）
@@ -263,6 +269,7 @@ function help(name: string, r: LedgerRules = DEFAULT_RULES): BotMessage {
       `代購退錢：QQ ${r.refund[0]}500`,
       "",
       "查庫存：庫存／ANA 庫存／醫生兔兔 庫存",
+      "總結：總結／鎌倉 總結（賣多少、賺多少、在路上、付錢了沒）",
     ].join("\n"),
     quick: [{ label: "庫存", text: "庫存" }],
   };
@@ -293,6 +300,10 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     }
     await undoLedger(t, BOT, { batchIds: u.batchIds, orderIds: u.orderIds });
     return [{ text: `復原了，剛剛記的 ${u.batchIds.length} 個代購都刪掉了。` }];
+  }
+  if (kind === "sum") {
+    const c = await t.category.findUnique({ where: { id: a }, select: { id: true, name: true } });
+    return c ? [(await seriesSummary(t, owner, c, appUrl)).msg] : [{ text: "找不到這個系列。" }];
   }
   if (kind === "profit") {
     const c = await t.category.findUnique({ where: { id: a }, select: { id: true, name: true } });
@@ -577,12 +588,12 @@ const num0 = (n: number, c: string = INK) => tx_(String(n), { flex: 2, align: "e
 /** 庫存卡：角色｜庫存｜客訂｜未確認（跟 APP 庫存頁一樣算），在哪個平台賣的寫在角色下面小字 */
 function stockRows(chars0: Char[], series: string | null) {
   const chars = chars0.filter(shown);
-  const head = { type: "box", layout: "horizontal", spacing: "md", contents: [tx_("角色", { flex: 5, size: "xxs", color: MUTE }), ...["庫存", "客訂", "未確認"].map((h) => tx_(h, { flex: 2, size: "xxs", color: MUTE, align: "end", wrap: false }))] };
-  const rows = chars.map((x) => ({
+  const head = { type: "box", layout: "horizontal", spacing: "md", ...headPad, contents: [tx_("角色", { flex: 5, size: "xxs", color: MUTE }), ...["庫存", "客訂", "未確認"].map((h) => tx_(h, { flex: 2, size: "xxs", color: MUTE, align: "end", wrap: false }))] };
+  const rows = chars.map((x, i) => ({
     type: "box",
     layout: "horizontal",
     spacing: "md",
-    margin: "md",
+    ...zebra(i),
     contents: [
       { type: "box", layout: "vertical", flex: 5, contents: [tx_(series ? shortName(x.name, series) : x.name), ...(detail(x) ? [tx_(detail(x), { size: "xxs", color: MUTE })] : [])] },
       num0(x.left, x.left < 0 ? BAD : INK),
@@ -942,8 +953,8 @@ async function profitCard(t: Tx, owner: string, c: Cat, appUrl: string): Promise
   const rows = v.chars.filter((x) => x.bought > 0).slice(0, 20);
   if (rows.length) {
     body.push(sep("lg"));
-    body.push({ type: "box", layout: "horizontal", spacing: "md", contents: [tx_("角色", { flex: 5, size: "xxs", color: MUTE }), ...["平均成本", "售價", "一隻賺"].map((h) => tx_(h, { flex: 2, size: "xxs", color: MUTE, align: "end", wrap: false }))] });
-    for (const x of rows) {
+    body.push({ type: "box", layout: "horizontal", spacing: "md", ...headPad, contents: [tx_("角色", { flex: 5, size: "xxs", color: MUTE }), ...([["平均成本", 3], ["售價", 2], ["一隻賺", 2]] as const).map(([h, f]) => tx_(h, { flex: f, size: "xxs", color: MUTE, align: "end", wrap: false }))] });
+    for (const [i, x] of rows.entries()) {
       const avg = sp.rows.get(x.productId)?.avg ?? null;
       const price = prices.get(x.productId) ?? null;
       const each = avg != null && price != null ? Math.round(price - avg) : null;
@@ -951,8 +962,8 @@ async function profitCard(t: Tx, owner: string, c: Cat, appUrl: string): Promise
         type: "box",
         layout: "horizontal",
         spacing: "md",
-        margin: "sm",
-        contents: [tx_(shortName(x.name, c.name), { flex: 5, size: "sm" }), tx_(avg != null ? nt(Math.round(avg)) : "-", { flex: 2, align: "end", wrap: false, size: "sm" }), tx_(price != null ? nt(price) : "-", { flex: 2, align: "end", wrap: false, size: "sm" }), tx_(each != null ? nt(each) : "-", { flex: 2, align: "end", wrap: false, size: "sm", weight: "bold", color: each == null ? MUTE : each >= 0 ? GOOD : BAD })],
+        ...zebra(i),
+        contents: [tx_(shortName(x.name, c.name), { flex: 5, size: "sm" }), tx_(avg != null ? nt(Math.round(avg)) : "-", { flex: 3, align: "end", wrap: false, size: "sm" }), tx_(price != null ? nt(price) : "-", { flex: 2, align: "end", wrap: false, size: "sm" }), tx_(each != null ? nt(each) : "-", { flex: 2, align: "end", wrap: false, size: "sm", weight: "bold", color: each == null ? MUTE : each >= 0 ? GOOD : BAD })],
       });
     }
   }
@@ -969,4 +980,91 @@ async function tryProfit(t: Tx, owner: string, text: string, appUrl: string): Pr
   if (!hit.length) return [{ text: `找不到「${q}」這個系列。` }];
   if (hit.length > 1) return [{ text: `「${q}」對到好幾個系列，看哪一個？`, quick: hit.slice(0, 13).map((c) => ({ label: c.name, data: `profit|${c.id}` })) }];
   return [await profitCard(t, owner, hit[0], appUrl)];
+}
+
+// ── 總結：賣了多少、賺多少、還在路上多少、代購的錢付了沒 ──
+
+async function seriesSummary(t: Tx, owner: string, c: Cat, appUrl: string) {
+  const [sp, v] = await Promise.all([seriesProfit(t, c.id, { owner }), ledgerView(t, { categoryId: c.id, owner })]);
+  const ch = v.chars;
+  const soldQty = sp.sold.qty + sp.pre.qty;
+  const soldRev = sp.sold.revenue + sp.pre.revenue;
+  const earned = Math.round(sp.sold.revenue - sp.sold.cost + sp.pre.revenue - sp.pre.cost);
+  const onHand = sum(ch, (x) => x.onHand);
+  const sure = sum(ch, (x) => x.sure);
+  const unsure = sum(ch, (x) => x.unsure);
+  const left = sum(ch, (x) => Math.max(0, x.left));
+  const owed = v.rows.reduce((a, r) => a + Math.max(0, r.paid - r.total), 0);
+  const x = { soldQty, soldRev, earned, shipped: sp.sold.qty, pre: sp.pre.qty, onHand, sure, unsure, left, due: v.totals.due, dueAgents: v.totals.dueAgents, owed, overAgents: v.totals.overAgents, total: v.totals.total, paid: v.totals.paid, profit: Math.round(sp.profit) };
+  const head = (l: string) => tx_(l, { size: "xs", color: MUTE, weight: "bold", margin: "lg" });
+  const body: Record<string, unknown>[] = [
+    tx_("賣出", { size: "xs", color: MUTE, weight: "bold" }),
+    pair(`${soldQty} 隻（已出貨 ${sp.sold.qty}、客訂 ${sp.pre.qty}）`, `賣 NT$ ${nt(Math.round(soldRev))}`),
+    pair("賺", `NT$ ${nt(earned)}`, { weight: "bold" }, { weight: "bold", color: earned >= 0 ? GOOD : BAD, size: "md" }),
+    sep(),
+    head("還在路上"),
+    pair("一定到（買到了、還沒寄到）", `${sure} 隻`, { size: "xs" }),
+    pair("未確認（還不知道買到沒）", `${unsure} 隻`, { size: "xs" }, { color: unsure ? WARN : INK }),
+    pair("手上現有", `${onHand} 隻`),
+    pair("還能賣（庫存）", `${left} 隻`, { weight: "bold" }, { weight: "bold" }),
+    sep(),
+    head("付代購"),
+    pair("應付", `NT$ ${nt(v.totals.total)}`),
+    pair("已轉帳", `NT$ ${nt(v.totals.paid)}`),
+  ];
+  if (v.totals.due > 0) body.push(pair(`還要轉：${v.totals.dueAgents.join("、")}`, `NT$ ${nt(v.totals.due)}`, { weight: "bold" }, { weight: "bold", color: ROSE }));
+  if (owed > 0) body.push(pair(`代購要退你：${v.totals.overAgents.join("、")}`, `NT$ ${nt(owed)}`, { weight: "bold" }, { weight: "bold", color: WARN }));
+  if (v.totals.due <= 0 && owed <= 0) body.push(pair("付清", "", { weight: "bold", color: GOOD }));
+  body.push(sep("lg"));
+  body.push(pair("全部賣完預估賺", `NT$ ${nt(x.profit)}`, { size: "xs", color: MUTE }, { size: "xs", color: MUTE }));
+  const text = `【${c.name}】賣出 ${soldQty} 隻、賣 ${nt(Math.round(soldRev))}、賺 ${nt(earned)}；在路上 一定到 ${sure}・未確認 ${unsure}；手上 ${onHand}、還能賣 ${left}；${v.totals.due > 0 ? `還要轉 ${nt(v.totals.due)}（${v.totals.dueAgents.join("、")}）` : owed > 0 ? `代購要退 ${nt(owed)}` : "代購都付清"}`;
+  return { x, msg: { text, flex: bubble("總結", c.name, body, [linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/categories/${c.id}` })]) } as BotMessage };
+}
+
+async function summary0(t: Tx, owner: string, q: string, appUrl: string): Promise<BotMessage[]> {
+  const mine = await myCats(t, owner);
+  if (!mine.length) return [{ text: "你還沒有記過採購。" }];
+  if (q) {
+    const hit = matchCats(mine, q);
+    if (!hit.length) return [{ text: `找不到「${q}」這個系列。` }];
+    if (hit.length > 1) return [{ text: `「${q}」對到好幾個系列，看哪一個？`, quick: hit.slice(0, 13).map((c) => ({ label: c.name, data: `sum|${c.id}` })) }];
+    return [(await seriesSummary(t, owner, hit[0], appUrl)).msg];
+  }
+  // 全部系列：上面合計，下面每個系列一行
+  const list: { c: Cat; x: Awaited<ReturnType<typeof seriesSummary>>["x"] }[] = [];
+  for (const c of mine.slice(0, 30)) list.push({ c, x: (await seriesSummary(t, owner, c, appUrl)).x });
+  const S = (f: (x: (typeof list)[number]["x"]) => number) => list.reduce((a, l) => a + f(l.x), 0);
+  const due = S((x) => x.due);
+  const owed = S((x) => x.owed);
+  const body: Record<string, unknown>[] = [
+    pair(`賣出 ${S((x) => x.soldQty)} 隻`, `賣 NT$ ${nt(Math.round(S((x) => x.soldRev)))}`),
+    pair("賺", `NT$ ${nt(S((x) => x.earned))}`, { weight: "bold" }, { weight: "bold", color: S((x) => x.earned) >= 0 ? GOOD : BAD, size: "md" }),
+    pair("在路上：一定到", `${S((x) => x.sure)} 隻`),
+    pair("在路上：未確認", `${S((x) => x.unsure)} 隻`, {}, { color: S((x) => x.unsure) ? WARN : INK }),
+    pair("手上現有／還能賣", `${S((x) => x.onHand)}／${S((x) => x.left)} 隻`),
+    pair("還要轉給代購", `NT$ ${nt(due)}`, { weight: "bold" }, { weight: "bold", color: due ? ROSE : GOOD }),
+    ...(owed ? [pair("代購要退你", `NT$ ${nt(owed)}`, {}, { color: WARN, weight: "bold" })] : []),
+    sep("lg"),
+    { type: "box", layout: "horizontal", spacing: "sm", ...headPad, contents: [tx_("系列", { flex: 6, size: "xxs", color: MUTE }), ...([["賣出", 2], ["賺", 3], ["在路上", 3], ["還要轉", 3]] as const).map(([h, f]) => tx_(h, { flex: f, size: "xxs", color: MUTE, align: "end", wrap: false }))] },
+  ];
+  for (const [ri, { c, x }] of list.filter((l) => l.x.soldQty || l.x.sure || l.x.unsure || l.x.left || l.x.due || l.x.owed).slice(0, 20).entries()) {
+    // 系列名稱一行就好（太長的後面變「…」）；點這一行看這個系列的總結
+    body.push({
+      type: "box",
+      layout: "horizontal",
+      spacing: "sm",
+      ...zebra(ri),
+      action: { type: "postback", label: cut(c.name, 20), data: `sum|${c.id}`, displayText: `${c.name} 總結` },
+      contents: [
+        tx_(c.name, { flex: 6, size: "xs", wrap: false, color: ROSE }),
+        tx_(String(x.soldQty), { flex: 2, size: "xs", align: "end", wrap: false }),
+        tx_(nt(x.earned), { flex: 3, size: "xs", align: "end", wrap: false, color: x.earned >= 0 ? GOOD : BAD }),
+        tx_(String(x.sure + x.unsure), { flex: 3, size: "xs", align: "end", wrap: false }),
+        tx_(x.due ? nt(x.due) : x.owed ? `退${nt(x.owed)}` : "清", { flex: 3, size: "xs", align: "end", wrap: false, color: x.due ? ROSE : x.owed ? WARN : GOOD }),
+      ],
+    });
+  }
+  const text = `總結：賣出 ${S((x) => x.soldQty)} 隻、賺 ${nt(S((x) => x.earned))}；在路上 一定到 ${S((x) => x.sure)}・未確認 ${S((x) => x.unsure)}；還要轉 ${nt(due)}${owed ? `；代購要退 ${nt(owed)}` : ""}`;
+  body.push(tx_("點系列名稱看那個系列的總結", { size: "xxs", color: MUTE, margin: "lg" }));
+  return [{ text, flex: bubble("總結", `全部系列（${list.length} 個）`, body, undefined, "giga") }];
 }

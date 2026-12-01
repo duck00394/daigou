@@ -279,3 +279,17 @@ describe("LINE 記帳機器人：賣出算賺多少、系列賺多少", () => {
     expect(JSON.stringify(p.flex)).toContain("一隻賺");
   });
 });
+
+describe("LINE 記帳機器人：總結", () => {
+  it("鎌倉 總結、總結", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => saveCategory(t, actor, null, { name: "本舖 鎌倉店" }));
+    first(await send("U1", "本舖 鎌倉店\nYUANS\n鎌倉大佛 726/只 吉伊*2+兔兔*1\n已轉1000"));
+    first(await tap("U1", "pick|all|new"));
+    first(await send("U1", "賣 鎌倉吉伊大佛 *1 $900 koca"));
+    const a = first(await send("U1", "鎌倉 總結"));
+    expect(a.text).toContain("【本舖 鎌倉店】賣出 1 隻、賣 900、賺 174；在路上 一定到 3・未確認 0；手上 0、還能賣 2；還要轉 1,178（YUANS）");
+    const b = first(await send("U1", "總結"));
+    expect(b.text).toContain("總結：賣出 1 隻、賺 174");
+  });
+});
