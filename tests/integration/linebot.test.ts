@@ -151,3 +151,50 @@ describe("LINE 記帳機器人：庫存寫法、改記帳寫法", () => {
     await tx((t) => setLedgerRules(t, actor, null));
   });
 });
+
+describe("LINE 記帳機器人：一塊一塊的寫法", () => {
+  it("代購／系列／品項 792/只 角色*1+角色*2", async () => {
+    await bindAs("U1", jing);
+    const store = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "本舖 鎌倉店" })).id;
+      await createProduct(t, actor, { name: "鎌倉大佛 吉伊", categoryIds: [c] });
+      await createProduct(t, actor, { name: "鎌倉大佛 兔兔", categoryIds: [c] });
+      return c;
+    });
+    const text = "YUANS\n本舖 鎌倉店\n鎌倉大佛 792/只 吉伊*1+兔兔*1+栗子*2\n繡球花頭 726/只 吉伊*2+小八*1+兔兔*2\n已轉5000";
+    const a = first(await send("U1", text));
+    // 栗子、繡球花頭的都還沒有：一起問
+    expect(a.text).toContain("還沒有：鎌倉大佛 栗子、繡球花頭 吉伊、繡球花頭 小八、繡球花頭 兔兔");
+    const b = first(await tap("U1", "pick|all|new"));
+    expect(b.text).toContain("記好了：本舖 鎌倉店");
+    expect(b.text).toContain("鎌倉大佛 吉伊、鎌倉大佛 兔兔、鎌倉大佛 栗子（新）×2、繡球花頭 吉伊（新）×2");
+    const v = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    expect(v.rows[0].agent).toBe("YUANS");
+    expect([v.rows[0].total, v.rows[0].paid]).toEqual([792 * 4 + 726 * 5, 5000]);
+  });
+});
+
+describe("LINE 記帳機器人：系列在上、代購在下", () => {
+  it("本舖 鎌倉店／YUANS 順序反過來也可以；兩行都不認得就問", async () => {
+    await bindAs("U1", jing);
+    const store = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "本舖 鎌倉店" })).id;
+      await createProduct(t, actor, { name: "鎌倉大佛 吉伊", categoryIds: [c] });
+      return c;
+    });
+    const a = first(await send("U1", "本舖 鎌倉店\nYUANS\n鎌倉大佛 792/只 吉伊*1"));
+    expect(a.text).toContain("記好了：本舖 鎌倉店");
+    const v = await tx((t) => ledgerView(t, { categoryId: store, owner: jing }));
+    expect(v.rows[0].agent).toBe("YUANS");
+    // 都是新的：問哪一行是系列
+    const b = first(await send("U1", "夏日祭\n小熊屋\n浴衣 650/只 吉伊*1"));
+    expect(b.text).toContain("哪一個是系列");
+    const c = first(await tap("U1", "head|0"));
+    expect(c.text).toContain("沒有「夏日祭」");
+    const d = first(await tap("U1", "cat|new"));
+    expect(d.text).toContain("還沒有：浴衣 吉伊");
+    const e = first(await tap("U1", "pick|all|new"));
+    expect(e.text).toContain("記好了：夏日祭");
+    expect(e.text).toContain("小熊屋");
+  });
+});

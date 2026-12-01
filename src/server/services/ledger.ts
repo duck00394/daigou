@@ -74,6 +74,27 @@ export type ResolvedLine = {
   noAgent: boolean; // 最前面寫的是角色、不是代購名稱
 };
 
+/** 品項＋角色：名稱（或別名）同時有這兩個字的商品；新建時名稱＝「品項 角色」 */
+function findGrouped(ps: SeriesProduct[], group: string, char: string): { hit: Hit; name: string } {
+  const name = `${group} ${char}`;
+  const g = normalizeKey(group);
+  const c = normalizeKey(char);
+  const direct = findProduct(ps, name);
+  if (direct.status === "exact" && direct.product!.keys.some((k) => k === g + c)) return { hit: direct, name };
+  const both = ps.filter((p) => p.keys.some((k) => k.includes(g) && k.includes(c)));
+  if (both.length === 1) return { hit: { status: "exact", product: both[0], candidates: both }, name };
+  if (both.length > 1) {
+    // 「兔兔」也對到「兔兔 S」：名字最短（最剛好）的那個只有一個就用它
+    const len = (p: SeriesProduct) => Math.min(...p.keys.filter((k) => k.includes(g) && k.includes(c)).map((k) => k.length));
+    const best = Math.min(...both.map(len));
+    const top = both.filter((p) => len(p) === best);
+    if (top.length === 1 && best === g.length + c.length) return { hit: { status: "exact", product: top[0], candidates: both }, name };
+    return { hit: { status: "ambiguous", product: null, candidates: both }, name };
+  }
+  // 對不到：不列「很像的」（鎌倉大佛 栗子 跟 鎌倉大佛 吉伊 很像但不是同一個），一起問要不要新建
+  return { hit: { status: "none", product: null, candidates: [] }, name };
+}
+
 /**
  * 把一行的角色對到商品；「醫生 兔兔 師傅」這種分開打的：
  * 「醫生」單獨對到好幾個 → 當成前綴，接下來的「兔兔」先試「醫生兔兔」
@@ -82,6 +103,23 @@ function resolveItems(ps: SeriesProduct[], line: LedgerLine) {
   const out: ResolvedItem[] = [];
   let prefix = "";
   for (const it of line.items) {
+    if (it.group) {
+      // 「鎌倉大佛 吉伊」：品項＋角色一起對
+      const { hit, name } = findGrouped(ps, it.group, it.text);
+      const p = hit.product;
+      out.push({
+        text: name,
+        qty: it.qty,
+        price: it.price ?? p?.estCostTwd ?? null,
+        priceFrom: it.price != null ? "line" : p?.estCostTwd != null ? "default" : null,
+        mark: it.mark,
+        productId: p?.id ?? null,
+        productName: p?.name ?? null,
+        status: hit.status === "exact" ? "exact" : hit.status === "ambiguous" ? "ambiguous" : "new",
+        candidates: hit.candidates.map((c) => ({ id: c.id, name: c.name })),
+      });
+      continue;
+    }
     let text = it.text;
     let hit: Hit | null = null;
     if (prefix) {
@@ -139,7 +177,8 @@ function money(line: LedgerLine, items: ResolvedItem[]): Pick<ResolvedLine, "tot
 
 /** 打字時即時看「看得懂什麼」：不寫資料 */
 export async function previewLedger(t: Tx, input: { categoryId: string; text: string; seriesFirst?: boolean }) {
-  const parsed = parseLedger(input.text, { seriesFirst: input.seriesFirst, rules: await getLedgerRules(t) });
+  const catName = (await t.category.findUnique({ where: { id: input.categoryId }, select: { name: true } }))?.name ?? null;
+  const parsed = parseLedger(input.text, { seriesFirst: input.seriesFirst, rules: await getLedgerRules(t), seriesName: catName });
   const ps = await seriesProducts(t, input.categoryId);
   const lines: ResolvedLine[] = parsed.lines.map((l) => {
     const m = money(l, resolveItems(ps, l));

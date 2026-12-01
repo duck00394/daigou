@@ -7,7 +7,7 @@ import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
 import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, type CommitLine, type ResolvedLine } from "./ledger";
 import { addProductAlias, saveCategory } from "./catalog";
-import { alt, DEFAULT_RULES, type LedgerRules } from "@/lib/ledger-parse";
+import { alt, parseLedger, DEFAULT_RULES, type LedgerRules } from "@/lib/ledger-parse";
 
 const BOT: Actor = { userId: null };
 const CODE_MIN = 10;
@@ -176,7 +176,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 }
 
 // ── 等使用者選的 ──
-type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; eventId: string; at: number };
+type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; eventId: string; at: number };
 
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null };
@@ -295,6 +295,8 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
       if (!cat) return [{ text: "找不到這個系列，請重新傳一次。" }];
       p.catId = cat.id;
     }
+  } else if (kind === "head") {
+    p.seriesHead = Number(a) === 1 ? 1 : 0;
   } else if (kind === "pick") {
     if (a === "all") p.allNew = true;
     else p.picks[a] = b;
@@ -305,6 +307,45 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
 /** 採購帳文字：找系列 → 看得懂的直接記；對不到的先問 */
 async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: string): Promise<BotMessage[]> {
   const lines = p.text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  // 一塊一塊的寫法（代購／系列／品項 792/只 角色*1+角色*2）：系列在第二行
+  const blk = parseLedger(p.text, { rules: await getLedgerRules(t) });
+  if (!p.catId && blk.block) {
+    const cats = await activeCats(t);
+    // 上面兩行哪一行是系列：對得到系列的那行（都對不到就當第二行是系列）
+    if (blk.heads.length >= 2) {
+      if (p.seriesHead != null) blk.series = blk.heads[p.seriesHead];
+      else {
+        const h0 = matchCats(cats, blk.heads[0]).length > 0;
+        const h1 = matchCats(cats, blk.heads[1]).length > 0;
+        if (h0 && !h1) blk.series = blk.heads[0];
+        else if (!h0 && !h1) {
+          // 兩行都不是現有的系列：問哪一行是系列
+          await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
+          return [{ text: `「${blk.heads[0]}」和「${blk.heads[1]}」哪一個是系列？（另一個當代購）\n（不記了就傳「取消」）`, quick: [0, 1].map((i) => ({ label: blk.heads[i], data: `head|${i}` })) }];
+        }
+      }
+    }
+    if (blk.series) {
+      const hit = matchCats(cats, blk.series);
+      if (hit.length === 1) p.catId = hit[0].id;
+      else {
+        p.seriesName = blk.series;
+        await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
+        if (hit.length > 1) return [{ text: `「${blk.series}」對到好幾個系列，是哪一個？`, quick: hit.slice(0, 12).map((c) => ({ label: c.name, data: `cat|${c.id}` })) }];
+        const near = similarCats(cats, blk.series).slice(0, 11);
+        return [{ text: `沒有「${blk.series}」這個系列。要新建，還是下面哪一個？\n（不記了就傳「取消」）`, quick: [{ label: `新建 ${blk.series}`, data: "cat|new" }, ...near.map((c) => ({ label: c.name, data: `cat|${c.id}` }))] }];
+      }
+    } else {
+      const last = await getJson<{ catId: string }>(t, `linebot:lastcat:${ev.lineUserId}`);
+      const lastCat = last ? cats.find((c) => c.id === last.catId) : null;
+      if (lastCat) p.catId = lastCat.id;
+      else {
+        await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
+        const mine = (await myCats(t, owner)).slice(0, 12);
+        return [{ text: "要記在哪個系列？（代購名稱下一行寫系列名稱就不用選）", quick: (mine.length ? mine : cats.slice(0, 12)).map((c) => ({ label: c.name, data: `cat|${c.id}` })) }];
+      }
+    }
+  }
   if (!p.catId) {
     const cats = await activeCats(t);
     const first = lines[0] ?? "";

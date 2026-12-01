@@ -3,7 +3,7 @@
 // 只拆字，不查資料庫；角色要對到哪個商品由伺服器那邊決定（簡寫、「醫生 兔兔」分開打都在那邊處理）
 
 export type Mark = "koca" | "myship" | "sold" | null;
-export type ItemToken = { text: string; qty: number; price: number | null; mark: Mark };
+export type ItemToken = { text: string; qty: number; price: number | null; mark: Mark; group?: string | null }; // group：品項（「鎌倉大佛 792/只 吉伊*1」的鎌倉大佛）
 export type LedgerLine = {
   raw: string;
   agent: string;
@@ -153,13 +153,15 @@ export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): Led
  * - 第一行只有一個詞、沒有金額 → 當成系列名稱（LINE 用；頁面上系列另外選）
  * - 「❌為Koca已上架商品」這種說明、只有名字沒有角色也沒有金額的行會略過
  */
-export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?: LedgerRules } = {}) {
+export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?: LedgerRules; seriesName?: string | null } = {}) {
   const rules = opts.rules ?? DEFAULT_RULES;
   const rows = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   let series: string | null = null;
-  if (opts.seriesFirst && rows.length && !/\d/.test(rows[0]) && !/\s/.test(rows[0].replace(/\s*系列$/, "系列"))) series = rows.shift()!;
+  // seriesFirst：呼叫的人已經認出第一行是系列名稱
+  if (opts.seriesFirst && rows.length) series = rows.shift()!;
   const lines: LedgerLine[] = [];
   const ignored: string[] = [];
+  if (rows.some((r) => GROUP.test(half(r)))) return { ...parseBlocks(rows, rules, opts.seriesName ?? null), block: true as const };
   // 只有金額的行（「20賣貨便」「已轉2056」）是上一個代購的，接到上一行
   const { AMT } = compile(rules);
   for (const r of rows) {
@@ -182,5 +184,92 @@ export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?:
     }
     lines.push(l);
   }
-  return { series, lines, ignored };
+  return { series, lines, ignored, heads: [] as string[], block: false as const };
+}
+
+/** 「鎌倉大佛 792/只 吉伊*1+兔兔*1+栗子*2」：品項、每隻價錢、角色*數量 */
+const GROUP = /^(.+?)\s*([\d,]+)\s*元?\s*(?:\/|／|每)\s*(?:只|隻|個|件|顆)\s+(.+)$/;
+
+/**
+ * 一塊一塊的寫法：
+ *   YUANS              ← 代購（可以接已轉）
+ *   本舖 鎌倉店          ← 系列（可以不寫）
+ *   鎌倉大佛 792/只 吉伊*1+兔兔*1+栗子*2
+ *   繡球花頭 726/只 吉伊*2+小八*1
+ *   已轉5000            ← 金額接到這個代購
+ * 下一個代購再從名字那行開始
+ */
+const loose = (x: string) => half(x).toLowerCase().replace(/[\s()（）]/g, "");
+/** 這行是不是系列名稱（一樣，或一個包含另一個） */
+const sameSeries = (line: string, series: string) => {
+  const a = loose(line);
+  const b = loose(series);
+  return !!a && !!b && (a === b || (a.length >= 2 && (a.includes(b) || b.includes(a))));
+};
+
+function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | null) {
+  const { AMT } = compile(rules);
+  const lines: LedgerLine[] = [];
+  const ignored: string[] = [];
+  let series: string | null = null;
+  let cur: LedgerLine | null = null;
+  let headers: string[] = [];
+  let pre: string[] = []; // 名字那行下面、品項前面的金額行
+  let heads: string[] = []; // 第一塊上面那兩行（代購、系列；順序可以反過來）
+  const addAmounts = (l: LedgerLine, x: LedgerLine) => {
+    l.paid.push(...x.paid);
+    l.ship += x.ship;
+    if (x.extra2 != null) l.extra2 = (l.extra2 ?? 0) + x.extra2;
+    l.need2 ||= x.need2;
+    if (x.total != null) l.total = x.total;
+  };
+  for (const r of rows) {
+    const h = half(r);
+    const g = GROUP.exec(h);
+    if (g) {
+      if (!cur) {
+        if (!headers.length) {
+          ignored.push(r);
+          continue;
+        }
+        // 兩行：一行代購、一行系列（「系列在上、代購在下」也可以：跟系列名稱一樣的那行是系列）
+        let ai = 0;
+        if (headers.length >= 2 && seriesName && sameSeries(headers[0], seriesName) && !sameSeries(headers[1], seriesName)) ai = 1;
+        if (!lines.length) heads = headers.slice(0, 2);
+        const head = parseLine(headers[ai], rules);
+        cur = { raw: headers[ai], agent: head?.agent ?? headers[ai], items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, skipped: [] };
+        if (head) addAmounts(cur, head);
+        for (const x of pre) addAmounts(cur, parseLine(`_ ${x}`, rules)!);
+        if (pre.length) cur.raw += `\n${pre.join("\n")}`;
+        pre = [];
+        if (headers.length >= 2 && series == null) series = headers[1 - ai];
+        ignored.push(...headers.slice(2));
+        headers = [];
+        lines.push(cur);
+      }
+      const sub = parseLine(`_ ${g[3]}`, rules);
+      const price = num(g[2]);
+      for (const it of sub?.items ?? []) cur.items.push({ ...it, group: g[1].trim(), price: it.price ?? price });
+      if (sub) {
+        addAmounts(cur, sub);
+        cur.skipped.push(...sub.skipped);
+      }
+      cur.raw += `\n${r}`;
+      continue;
+    }
+    const toks = h.split(/[\s、,]+/).filter(Boolean);
+    if (toks.length && toks.every((x) => AMT.test(x))) {
+      if (cur) {
+        addAmounts(cur, parseLine(`_ ${r}`, rules)!);
+        cur.raw += `\n${r}`;
+      } else if (headers.length) pre.push(r);
+      else ignored.push(r);
+      continue;
+    }
+    // 名字那行：新的一塊
+    cur = null;
+    headers.push(r);
+  }
+  ignored.push(...headers);
+  return { series, lines, ignored, heads };
 }
