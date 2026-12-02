@@ -753,3 +753,44 @@ describe("LINE 記帳機器人：收款通知沒寫系列全名", () => {
     expect(r.text).toContain("收款通知：本舖 和服A");
   });
 });
+
+describe("LINE 記帳機器人：收款通知對不到系列 → 選或新建；看不懂的存起來", () => {
+  it("新建「吉伊卡哇本舖新品」選種類後接著記", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      await t.supplier.create({ data: { name: "星願日本代購" } });
+      await (await import("@/server/services/ledger")).saveAgentAlias(t, actor, "星願", "星願日本代購");
+    });
+    const notice = "您好～「1113吉伊卡哇本舖新品」的購買結果出來囉\n✅ 購得的商品\n・和服吊飾娃-吉伊 x1　$605\n・和服吊飾娃-小八 x1　$605\n💳 帳號：0000000000000\n星願無法協助追回";
+    const q = first(await send("U1", notice));
+    expect(q.text).toContain("對不到現有的系列");
+    expect(q.quick!.map((x) => x.label)).toContain("新建「吉伊卡哇本舖新品」");
+    const ty = first(await tap("U1", "nnew|ask"));
+    expect(ty.text).toContain("是哪一種");
+    const r = first(await tap("U1", "nnew|0"));
+    expect(r.text).toContain("收款通知：吉伊卡哇本舖新品｜星願日本代購");
+    expect(await prisma.category.count({ where: { name: "吉伊卡哇本舖新品" } })).toBe(1);
+  });
+  it("看不懂的訊息存起來；帳號那行不存；AI 猜錯也存", async () => {
+    await bindAs("U1", jing);
+    const { listUnknown } = await import("@/server/services/linebot");
+    expect(first(await send("U1", "這個怎麼弄啦")).text).not.toContain("哪個系列");
+    let u = await tx((t) => listUnknown(t));
+    expect(u[0].reason).toBe("看不懂");
+    expect(u[0].text).toBe("這個怎麼弄啦");
+    const { maskPrivate } = await import("@/server/services/linebot");
+    expect(maskPrivate("醫生兔兔$570\n帳號：0000000000000\n總金額：570")).toBe("醫生兔兔$570\n總金額：570");
+    const { vi } = await import("vitest");
+    process.env.GEMINI_API_KEY = "test-key";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ command: "小芷 已付清", meaning: "付清小芷" }) }] } }] }), { status: 200 })));
+    try {
+      first(await send("U1", "小芷那邊搞定了啦"));
+      first(await tap("U1", "ai|no"));
+      u = await tx((t) => listUnknown(t));
+      expect([u[0].reason, u[0].ai]).toEqual(["AI 猜錯", "小芷 已付清"]);
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.GEMINI_API_KEY;
+    }
+  });
+});

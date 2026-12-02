@@ -37,3 +37,11 @@ export async function setupRichMenuAction() {
     return { ok: true };
   });
 }
+
+/** 看不懂的訊息：全部清掉（整理完以後） */
+export async function clearUnknownAction() {
+  return run(async (a) => {
+    await tx((t) => B.clearUnknown(t, a));
+    return { ok: true };
+  });
+}

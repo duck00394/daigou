@@ -1,8 +1,8 @@
 "use client";
 // 設定 → LINE 記帳機器人：產生綁定碼，在機器人聊天室傳「綁定 123456」
 import { useState } from "react";
-import { Button, useRun } from "@/components/client";
-import { createBindCodeAction, setupRichMenuAction, unbindLineAction } from "@/actions/linebot";
+import { Button, notify, useRun } from "@/components/client";
+import { clearUnknownAction, createBindCodeAction, setupRichMenuAction, unbindLineAction } from "@/actions/linebot";
 
 export function LineBotBind({ meName, bindings, configured }: { meName: string | null; bindings: { lineUserId: string; name: string }[]; configured: boolean }) {
   const { run, pending } = useRun();
@@ -37,5 +37,56 @@ export function LineBotBind({ meName, bindings, configured }: { meName: string |
         <Button loading={pending} onClick={() => run(() => createBindCodeAction(), { onOk: (d) => setCode(d) })} data-testid="linebot-code">產生綁定碼</Button>
       )}
     </div>
+  );
+}
+
+type Unknown = { at: number; text: string; reason: string; ai: string | null };
+
+/** 機器人看不懂、或 AI 猜錯的訊息：累積幾則後「全部複製」貼給 Claude，整理成固定寫法 */
+export function LineBotUnknown({ items }: { items: Unknown[] }) {
+  const { run, pending } = useRun();
+  const when = (n: number) => new Date(n).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+  const copy = async () => {
+    const all = items.map((u) => `【${when(u.at)}・${u.reason}】\n${u.text}${u.ai ? `\n（AI 猜的：${u.ai}）` : ""}`).join("\n\n");
+    try {
+      await navigator.clipboard.writeText(all);
+      notify("複製好了，貼給 Claude 就可以", "ok");
+    } catch {
+      notify("這台裝置不能直接複製，請長按文字自己選");
+    }
+  };
+  return (
+    <details className="group border-t border-line-2 pt-2 text-[14px]">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2">
+        <span>
+          看不懂的訊息
+          <span className={items.length ? "ml-1.5 font-semibold text-warn" : "ml-1.5 text-mute"}>{items.length} 則</span>
+        </span>
+        <span className="text-[12.5px] text-mute group-open:hidden">點開看</span>
+      </summary>
+      {items.length === 0 ? (
+        <p className="pb-2 text-mute">目前沒有。機器人看不懂、或你按了 AI 的「不是」，訊息會存在這裡。</p>
+      ) : (
+        <div className="space-y-2 pb-2">
+          <p className="text-[12.5px] text-mute">帳號、電話、地址那幾行不會存。累積幾則後按「全部複製」貼給 Claude，就能改成固定寫法。</p>
+          <div className="flex gap-2">
+            <Button onClick={copy}>全部複製</Button>
+            <Button loading={pending} onClick={() => run(() => clearUnknownAction(), { success: "清掉了" })}>整理完了，清掉</Button>
+          </div>
+          <ul className="divide-y divide-line-2 rounded-lg border border-line">
+            {items.map((u) => (
+              <li key={u.at} className="space-y-1 px-3 py-2">
+                <div className="flex justify-between gap-2 text-[12.5px] text-mute">
+                  <span>{u.reason}</span>
+                  <span className="num">{when(u.at)}</span>
+                </div>
+                <p className="line-clamp-4 whitespace-pre-wrap break-words text-ink-2">{u.text}</p>
+                {u.ai && <p className="whitespace-pre-wrap text-[12.5px] text-mute">AI 猜的：{u.ai}</p>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </details>
   );
 }

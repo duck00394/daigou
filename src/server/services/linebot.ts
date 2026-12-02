@@ -184,6 +184,40 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 // ── 等使用者選的 ──
 type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; jpShip?: number; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
+async function typeOptions(t: Tx) {
+  const custom = await listCustomCategoryTypes(t);
+  return [
+    ...["STORE_LIMITED", "FESTIVAL", "REGION", "SERIES", "ICHIBAN"].map((k) => ({ type: k, custom: null as string | null, label: categoryType[k] })),
+    ...custom.slice(0, 6).map((c) => ({ type: "CUSTOM", custom: c as string | null, label: c })),
+    { type: "GENERAL", custom: null as string | null, label: categoryType.GENERAL },
+  ];
+}
+
+// ── 看不懂的訊息：存起來（最多 50 則），之後一次整理成固定寫法 ──
+const UNKNOWN = "linebot:unknown";
+export type UnknownMsg = { at: number; text: string; reason: string; ai: string | null };
+/** 帳號、電話、地址這種不存：有這些字的整行拿掉，長數字遮掉 */
+export function maskPrivate(text: string) {
+  return text
+    .split(/\r?\n/)
+    .filter((l) => !/帳號|銀行|代碼|電話|手機|地址|收件|身分證/.test(l))
+    .join("\n")
+    .replace(/\d[\d-]{7,}\d/g, "（已隱藏）");
+}
+async function logUnknown(t: Tx, text: string, reason: string, ai: string | null = null) {
+  if (!text.trim()) return;
+  const list = (await getJson<UnknownMsg[]>(t, UNKNOWN)) ?? [];
+  list.unshift({ at: Date.now(), text: maskPrivate(text).slice(0, 800), reason, ai });
+  await putJson(t, UNKNOWN, list.slice(0, 50));
+}
+export async function listUnknown(t: Tx): Promise<UnknownMsg[]> {
+  return (await getJson<UnknownMsg[]>(t, UNKNOWN)) ?? [];
+}
+export async function clearUnknown(t: Tx, a: Actor) {
+  await del(t, UNKNOWN);
+  await audit(t, a, "linebot.unknown.clear", "AppSetting", UNKNOWN, {});
+}
+
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[]; fromAi?: boolean; allSeries?: boolean };
 
@@ -315,6 +349,19 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     if (!f || !c || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
     return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: `${c.name}\n${f.text}`, newAgents: ev.newAgents }, appUrl);
   }
+  if (kind === "nnew") {
+    // 收款通知的新系列：先選種類 → 建好 → 照剛剛那張通知重新跑
+    const f = await getJson<{ text: string; eventId: string; name: string; at: number }>(t, `linebot:noticenew:${ev.lineUserId}`);
+    if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新貼一次。" }];
+    const opts = await typeOptions(t);
+    if (a === "ask") return [{ text: `新系列「${f.name}」是哪一種？`, quick: opts.map((o, i) => ({ label: o.label, data: `nnew|${i}` })) }];
+    const o = opts[Number(a)];
+    if (!o) return [{ text: "請重新貼一次。" }];
+    await del(t, `linebot:noticenew:${ev.lineUserId}`);
+    const exist = (await activeCats(t)).find((c) => normalizeKey(c.name) === normalizeKey(f.name));
+    const c = exist ?? (await saveCategory(t, BOT, null, { name: f.name, type: o.type as Parameters<typeof saveCategory>[3]["type"], customType: o.custom }));
+    return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: `${c.name}\n${f.text}`, newAgents: ev.newAgents }, appUrl);
+  }
   if (kind === "notice") {
     type Extra = { catId: string; name: string; canonical: string };
     const f = await getJson<{ canonical: string; catId: string; jpShip: number; eventId: string; at: number; extras?: Extra[]; hint?: string }>(t, `linebot:notice:${ev.lineUserId}`);
@@ -335,7 +382,10 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     const f = await getJson<{ command: string; eventId: string; text: string; at: number }>(t, `linebot:ai:${ev.lineUserId}`);
     await del(t, `linebot:ai:${ev.lineUserId}`);
     if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
-    if (a !== "yes") return [await smartHelp(t, owner, f.text)];
+    if (a !== "yes") {
+      await logUnknown(t, f.text, "AI 猜錯", f.command);
+      return [await smartHelp(t, owner, f.text)];
+    }
     // 照 AI 整理的寫法跑一次（之後的確認、復原都跟平常一樣）
     return handleEvent(t, { lineUserId: ev.lineUserId, eventId: `ai:${f.eventId}`, text: f.command, newAgents: ev.newAgents, fromAi: true }, appUrl);
   }
@@ -415,12 +465,7 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
       if (exist) p.catId = exist.id;
       else {
         // 新系列：先選種類（跟 APP「種類與系列管理」一樣）
-        const custom = await listCustomCategoryTypes(t);
-        p.typeOpts = [
-          ...["STORE_LIMITED", "FESTIVAL", "REGION", "SERIES", "ICHIBAN"].map((k) => ({ type: k, custom: null, label: categoryType[k] })),
-          ...custom.slice(0, 6).map((c) => ({ type: "CUSTOM", custom: c, label: c })),
-          { type: "GENERAL", custom: null, label: categoryType.GENERAL },
-        ];
+        p.typeOpts = await typeOptions(t);
         p.at = Date.now();
         await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
         return [{ text: `新系列「${name}」是哪一種？`, quick: p.typeOpts.map((o, i) => ({ label: o.label, data: `ctype|${i}` })) }];
@@ -518,6 +563,8 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
         p.fromLast = true;
       }
       else {
+        // 沒有數字、沒有 * + 的一句話：不像在記採購，不要問系列
+        if (!/[\d*＊+＋]/.test(p.text)) return [await aiOrHelp(t, ev, owner, p.text)];
         await putJson(t, `linebot:pending:${ev.lineUserId}`, p);
         const mine = (await myCats(t, owner)).slice(0, 12);
         return [{ text: "要記在哪個系列？（下次第一行寫系列名稱就不用選）", quick: (mine.length ? mine : cats.slice(0, 12)).map((c) => ({ label: c.name, data: `cat|${c.id}` })) }];
@@ -1741,14 +1788,20 @@ const AI_MODELS = () => [process.env.GEMINI_MODEL?.trim(), "gemini-3.1-flash-lit
 
 async function aiOrHelp(t: Tx, ev: BotEvent, owner: string, text: string): Promise<BotMessage> {
   const key = (process.env.GEMINI_API_KEY || "").trim();
-  if (!key || ev.fromAi || !text.trim()) return smartHelp(t, owner, text);
+  if (!key || ev.fromAi || !text.trim()) {
+    if (!ev.fromAi) await logUnknown(t, text, "看不懂");
+    return smartHelp(t, owner, text);
+  }
   const mine = await myCats(t, owner);
   const agents = [...new Set((await t.purchaseBatch.findMany({ where: { orderedById: owner }, orderBy: { createdAt: "desc" }, take: 200, select: { supplier: true, supplierRef: { select: { name: true } } } })).map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter(Boolean))].slice(0, 40);
   const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
   const lastCat = last?.catId ? mine.find((c) => c.id === last.catId)?.name : null;
   // 帳號、電話這種長數字不傳給 AI
-  const r = await askAi(key, text.replace(/\d[\d-]{7,}\d/g, "（已隱藏）"), { series: mine.slice(0, 40).map((c) => c.name), agents, lastSeries: lastCat ?? null, lastAgent: last?.agent ?? null });
-  if (!r?.command) return smartHelp(t, owner, text);
+  const r = await askAi(key, maskPrivate(text), { series: mine.slice(0, 40).map((c) => c.name), agents, lastSeries: lastCat ?? null, lastAgent: last?.agent ?? null });
+  if (!r?.command) {
+    await logUnknown(t, text, r ? "AI 也看不懂" : "AI 沒回應（可能額度用完）");
+    return smartHelp(t, owner, text);
+  }
   await putJson(t, `linebot:ai:${ev.lineUserId}`, { command: r.command, eventId: ev.eventId, text, at: Date.now() });
   const body: Record<string, unknown>[] = [
     tx_(r.meaning || "我把你的意思整理成這樣：", { size: "sm" }),
@@ -1765,6 +1818,7 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
   const prompt = [
     "你是代購記帳 LINE 機器人的翻譯員。把使用者的話改寫成機器人看得懂的「標準寫法」，只能用下面這些格式，不要自己發明：",
     "1. 記新的採購（多行）：第一行系列、第二行代購、第三行「角色*數量+角色*數量」、最後一行「總共金額」或「已轉金額」",
+    "1b. 代購傳來的收款通知／匯款明細（整段貼上）：第一行系列，第二行「代購 商品單價*數量 商品單價*數量」（每個商品寫它自己的單價，例「星願 醫生兔兔570*1 護士栗子570*1」）；受注、受注版不用寫；沒買到、不收費的不要寫；通知裡寫的是請你匯款，不代表已經付了，不要加已轉；有寫不含二補就在最後加「需二補」",
     "2. 付錢給代購：「代購 已轉金額」；要指定系列寫「系列 代購 已轉金額」；還剩一點走賣貨便寫「代購 已轉金額 留20賣貨便」；說「錢都轉了／付清了」但沒講金額，寫「代購 已付清」",
     "3. 沒買到：「代購 角色沒買到」",
     "4. 對完代購（多行）：第一行系列、第二行「代購 角色+角色全砍，其餘已匯款」（可加「，留20賣貨便」）",
@@ -1777,7 +1831,7 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
     `代購清單：${ctx.agents.join("、") || "（沒有）"}`,
     `上一次的系列：${ctx.lastSeries ?? "（沒有）"}；上一次的代購：${ctx.lastAgent ?? "（沒有）"}`,
     '只回 JSON：{"command": "標準寫法（多行用 \\n）或 null", "meaning": "用台灣繁體中文一句話說明你理解的意思"}',
-    `使用者說：${text.slice(0, 500)}`,
+    `使用者說：${text.slice(0, 1500)}`,
   ].join("\n");
   for (const model of AI_MODELS()) {
     const ac = new AbortController();
@@ -1873,12 +1927,14 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
     if (best > 0 && top.length === 1) cat = top[0];
     else if (part.length === 1) cat = part[0];
     else {
-      const ask = (best > 0 ? top : part).slice(0, 12);
-      if (ask.length > 1) {
-        // 給你選；選了等於在最前面補一行系列名稱
-        await putJson(t, `linebot:seriesfix:${ev.lineUserId}`, { text, eventId: ev.eventId, at: Date.now() });
-        return [{ text: "看得懂這是收款通知，是哪個系列的？（下次在最前面寫系列名稱的一部分就好，例：和服）", quick: ask.map((c) => ({ label: cut(c.name, 20), data: `sfix|${c.id}` })) }];
-      }
+      // 分不出來或都對不到：給你選現有的系列，或直接新建（名稱用通知上的團名）
+      const like = best > 0 ? top : part;
+      const ask = (like.length ? like : cats).slice(0, 11);
+      const newName = (title.replace(/^\s*\d{3,4}\s*/, "").replace(/的?(購買|收款|線上).*$/, "").trim() || lines.slice(0, 3).find((l) => l && !ITEM.test(l) && l.length <= 20 && !/[「」✅❌：:$＄]/.test(l)) || "").slice(0, 30);
+      await putJson(t, `linebot:seriesfix:${ev.lineUserId}`, { text, eventId: ev.eventId, at: Date.now() });
+      if (newName) await putJson(t, `linebot:noticenew:${ev.lineUserId}`, { text, eventId: ev.eventId, name: newName, at: Date.now() });
+      const msg = like.length > 1 ? "看得懂這是收款通知，是哪個系列的？" : "看得懂這是收款通知，但對不到現有的系列。選一個，或新建一個：";
+      return [{ text: `${msg}\n（下次在最前面寫系列名稱的一部分就好，例：和服）`, quick: [...ask.map((c) => ({ label: cut(c.name, 20), data: `sfix|${c.id}` })), ...(newName ? [{ label: cut(`新建「${newName}」`, 20), data: "nnew|ask" }] : [])] }];
     }
   }
   // 代購：通知裡出現的代購名稱（或記住的簡稱）
