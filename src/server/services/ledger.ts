@@ -247,6 +247,15 @@ function money(line: LedgerLine, items: ResolvedItem[]): Pick<ResolvedLine, "tot
 }
 
 /** 打字時即時看「看得懂什麼」：不寫資料 */
+// 通知上的名稱對到帳上哪個商品（對不到就是 null，記下來時會再問）
+export async function matchProductNames(t: Tx, categoryId: string, names: string[]): Promise<(string | null)[]> {
+  const ps = await seriesProducts(t, categoryId);
+  return names.map((n) => {
+    const h = findProduct(ps, n);
+    return h.status === "exact" && h.product ? h.product.name : null;
+  });
+}
+
 export async function previewLedger(t: Tx, input: { categoryId: string; text: string; seriesFirst?: boolean }) {
   const catName = (await t.category.findUnique({ where: { id: input.categoryId }, select: { name: true } }))?.name ?? null;
   const parsed = parseLedger(input.text, { seriesFirst: input.seriesFirst, rules: await getLedgerRules(t), seriesName: catName });

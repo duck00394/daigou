@@ -655,3 +655,46 @@ describe("LINE 記帳機器人：代購收款通知整段貼上", () => {
     expect(v3.rows.find((r) => r.items.length > 2)!.need2).toBe(true);
   });
 });
+
+describe("LINE 記帳機器人：代購自己打的匯款明細（沒有數量、受注）", () => {
+  it("yy 診所明細：受注是同一個；9090景品分開記；不記付款只提示", async () => {
+    await bindAs("U1", jing);
+    const [clinic, nn] = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      const n = (await saveCategory(t, actor, null, { name: "9090" })).id;
+      for (const ch of ["兔兔", "栗子", "小甲蟲"]) for (const ty of ["醫生吊娃", "護士吊娃"]) await createProduct(t, actor, { name: `醫生&護士${ch} ${ty}`, categoryIds: [c] });
+      await createProduct(t, actor, { name: "9090 景品", categoryIds: [n] });
+      await t.supplier.create({ data: { name: "YY Select" } });
+      return [c, n];
+    });
+    const msg = "yy\n診所\n匯款明細\n11/27新品\n醫生兔兔受注$570\n護士栗子$570\n小甲蟲$465\n\n9090景品$2500\n\n總金額：4105\n\n以上明細&金額確認無誤後\n幫我匯款❗️4065❗️剩下40賣貨便\n會分兩次出貨";
+    // yy 不是全名：先問是不是 YY Select
+    const q = first(await send("U1", msg));
+    expect(JSON.stringify(q)).toContain("YY Select");
+    const a = first(await tap("U1", /"data":"(afix\|[^"]+)"/.exec(JSON.stringify(q))![1]));
+    expect(a.text).toContain("收款通知：診所｜YY Select");
+    expect(a.text).toContain("醫生兔兔×1");
+    expect(a.text).toContain("9090（接著記）：景品×1");
+    expect(JSON.stringify(a.flex)).toContain("對得上");
+    expect(JSON.stringify(a.flex)).toContain("→ 醫生&護士兔兔 醫生吊娃");
+    expect(JSON.stringify(a.flex)).toContain("匯完傳：YYSelect 已轉4065 留40賣貨便");
+    const r = (await tap("U1", "notice|yes"))!;
+    // 「小甲蟲」沒寫醫生／護士：照平常一樣讓你選
+    expect(r[0].text).toContain("「小甲蟲」是哪一個");
+    expect(r[1].text).toContain("接著記");
+    expect(first(await tap("U1", r[0].quick!.find((x) => x.label.includes("醫生吊娃"))!.data as string)).text).toContain("記好了：診所");
+    const r2 = (await tap("U1", "notice|yes"))!;
+    expect(r2.map((m) => m.text).join("\n")).toContain("匯完傳");
+    const v = await tx((t) => ledgerView(t, { categoryId: clinic, owner: jing }));
+    expect(v.rows[0].total).toBe(1605);
+    expect(v.rows[0].items.map((i) => i.name)).toEqual(["醫生&護士兔兔 醫生吊娃", "醫生&護士栗子 護士吊娃", "醫生&護士小甲蟲 醫生吊娃"]);
+    const v2 = await tx((t) => ledgerView(t, { categoryId: nn, owner: jing }));
+    expect(v2.rows[0].total).toBe(2500);
+    expect(await prisma.supplierPayment.count()).toBe(0);
+    // 匯完：兩個系列都有錢沒轉 → 可以選「全部系列一起」
+    const s = first(await send("U1", "YYSelect 已轉4065 留40賣貨便"));
+    expect(JSON.stringify(s)).toContain("全部系列一起");
+    const s2 = first(await tap("U1", "sfix|all"));
+    expect(s2.text).toContain("4,065");
+  });
+});
