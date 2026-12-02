@@ -1859,7 +1859,28 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
   const title = /「([^」]+)」/.exec(text)?.[1] ?? "";
   const tk = normalizeKey(title);
   const head = lines.slice(0, 3).map((l) => normalizeKey(l));
-  const cat = cats.filter((c) => { const n = normalizeKey(c.name); return n.length >= 2 && (tk.includes(n) || head.some((h) => h === n || h.startsWith(n))); }).sort((a, b) => b.name.length - a.name.length)[0] ?? null;
+  let cat = cats.filter((c) => { const n = normalizeKey(c.name); return n.length >= 2 && (tk.includes(n) || head.some((h) => h === n || h.startsWith(n))); }).sort((a, b) => b.name.length - a.name.length)[0] ?? null;
+  if (!cat) {
+    // 沒寫全名：①上面寫的是系列名稱的一部分（「藝妓和服」→「藝妓&和服 本舖限定」）②看商品在哪個系列對得到最多
+    const nk = (x: string) => normalizeKey(x).replace(/[&＆+＋]/g, "");
+    const heads = lines.slice(0, 3).filter((l) => l && !ITEM.test(l)).flatMap((l) => [l, ...l.split(/\s+/)]).map(nk).filter((h) => h.length >= 2);
+    const part = cats.filter((c) => { const n = nk(c.name); return n.length >= 2 && heads.some((h) => n.includes(h)); });
+    const pool = part.length ? part : cats;
+    const keys = keep.map((i) => i.key);
+    const score = await Promise.all(pool.map(async (c) => (await matchProductNames(t, c.id, keys)).filter(Boolean).length));
+    const best = Math.max(0, ...score);
+    const top = pool.filter((_, i) => score[i] === best);
+    if (best > 0 && top.length === 1) cat = top[0];
+    else if (part.length === 1) cat = part[0];
+    else {
+      const ask = (best > 0 ? top : part).slice(0, 12);
+      if (ask.length > 1) {
+        // 給你選；選了等於在最前面補一行系列名稱
+        await putJson(t, `linebot:seriesfix:${ev.lineUserId}`, { text, eventId: ev.eventId, at: Date.now() });
+        return [{ text: "看得懂這是收款通知，是哪個系列的？（下次在最前面寫系列名稱的一部分就好，例：和服）", quick: ask.map((c) => ({ label: cut(c.name, 20), data: `sfix|${c.id}` })) }];
+      }
+    }
+  }
   // 代購：通知裡出現的代購名稱（或記住的簡稱）
   const sup = (await t.supplier.findMany({ select: { name: true } })).map((x) => x.name);
   const full = normalizeKey(text);
