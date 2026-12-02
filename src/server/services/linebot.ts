@@ -185,7 +185,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
 // ── 主程式：收到一則文字或按鈕 ──
-export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[] };
+export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[]; fromAi?: boolean };
 
 /** 回覆的最後一則沒有按鈕時，附上常用的問法（點了就問，不用打字） */
 export const DEFAULT_QUICK: QuickItem[] = [
@@ -267,6 +267,10 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
     await del(t, `linebot:pending:${ev.lineUserId}`);
     return await ledger(t, ev, owner, { text, catId: null, seriesFirst: false, seriesName: null, picks: {}, eventId: ev.eventId, at: Date.now() }, appUrl);
   } catch (e) {
+    if (e instanceof AgentAsk && text && !ev.fromAi && (process.env.GEMINI_API_KEY || "").trim() && e.candidates.some((c) => normalizeKey(e.typed).startsWith(normalizeKey(c)) && normalizeKey(e.typed).length > normalizeKey(c).length + 2)) {
+      // 「YUANS那邊江之島兔兔沒搶到」這種：代購名稱後面黏了一堆字，是句子沒拆對，交給 AI 整理
+      return [await aiOrHelp(t, ev, ev.lineUserId ? (await boundOperator(t, ev.lineUserId))?.id ?? "" : "", text)];
+    }
     if (e instanceof AgentAsk) {
       // 沒打全名：問是不是這個代購；選了就記住，接著把剛剛那句重新處理
       await putJson(t, `linebot:agentfix:${ev.lineUserId}`, { text: text || null, postback: ev.postback ?? null, eventId: ev.eventId, typed: e.typed, options: e.candidates, allowNew: e.allowNew, newAgents: ev.newAgents ?? [], at: Date.now() });
@@ -303,6 +307,14 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     const c = await t.category.findUnique({ where: { id: a }, select: { name: true } });
     if (!f || !c || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
     return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: `${c.name}\n${f.text}`, newAgents: ev.newAgents }, appUrl);
+  }
+  if (kind === "ai") {
+    const f = await getJson<{ command: string; eventId: string; text: string; at: number }>(t, `linebot:ai:${ev.lineUserId}`);
+    await del(t, `linebot:ai:${ev.lineUserId}`);
+    if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
+    if (a !== "yes") return [await smartHelp(t, owner, f.text)];
+    // 照 AI 整理的寫法跑一次（之後的確認、復原都跟平常一樣）
+    return handleEvent(t, { lineUserId: ev.lineUserId, eventId: `ai:${f.eventId}`, text: f.command, newAgents: ev.newAgents, fromAi: true }, appUrl);
   }
   if (kind === "help") {
     const k = a as HelpKey;
@@ -495,7 +507,7 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
   const pv = await previewLedger(t, { categoryId: catId, text: p.text, seriesFirst: p.seriesFirst });
   if (!pv.lines.length) {
     await del(t, `linebot:pending:${ev.lineUserId}`);
-    return [await smartHelp(t, owner, p.text)];
+    return [await aiOrHelp(t, ev, owner, p.text)];
   }
   const bad = pv.lines.find((l) => l.noAgent);
   if (bad) {
@@ -508,7 +520,7 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
   const looksSeries = allItems.some((it) => it.status !== "exact" && cats0.some((c) => normalizeKey(c.name) === normalizeKey(it.text)));
   if (!Object.keys(p.picks).length && !p.allNew && (looksSeries || (p.fromLast && allItems.length > 0 && allItems.every((it) => it.status !== "exact")))) {
     await del(t, `linebot:pending:${ev.lineUserId}`);
-    return [await smartHelp(t, owner, p.text)];
+    return [await aiOrHelp(t, ev, owner, p.text)];
   }
   // 代購沒打全名：先問（可以選「新的代購」）
   for (const l of pv.lines) l.agent = await agentOf(t, l.agent, { owner, allowNew: true, newAgents: ev.newAgents });
@@ -1684,4 +1696,74 @@ function helpTopic(k: HelpKey, c: { series: string; agent: string }, r: LedgerRu
         },
       ];
   }
+}
+
+// ── 規則看不懂：交給 AI 整理成機器人看得懂的寫法，先給人確認，按「對」才照著記 ──
+// 只傳打的那句、系列和代購名稱（不傳客人資料）；沒有設定金鑰、或 AI 連不上，就回到「看不懂＋範例」
+const AI_MODELS = () => [process.env.GEMINI_MODEL?.trim(), "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"].filter((x): x is string => !!x);
+
+async function aiOrHelp(t: Tx, ev: BotEvent, owner: string, text: string): Promise<BotMessage> {
+  const key = (process.env.GEMINI_API_KEY || "").trim();
+  if (!key || ev.fromAi || !text.trim()) return smartHelp(t, owner, text);
+  const mine = await myCats(t, owner);
+  const agents = [...new Set((await t.purchaseBatch.findMany({ where: { orderedById: owner }, orderBy: { createdAt: "desc" }, take: 200, select: { supplier: true, supplierRef: { select: { name: true } } } })).map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter(Boolean))].slice(0, 40);
+  const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
+  const lastCat = last?.catId ? mine.find((c) => c.id === last.catId)?.name : null;
+  const r = await askAi(key, text, { series: mine.slice(0, 40).map((c) => c.name), agents, lastSeries: lastCat ?? null, lastAgent: last?.agent ?? null });
+  if (!r?.command) return smartHelp(t, owner, text);
+  await putJson(t, `linebot:ai:${ev.lineUserId}`, { command: r.command, eventId: ev.eventId, text, at: Date.now() });
+  const body: Record<string, unknown>[] = [
+    tx_(r.meaning || "我把你的意思整理成這樣：", { size: "sm" }),
+    { type: "box", layout: "vertical", backgroundColor: "#F6F0E9", cornerRadius: "8px", paddingAll: "10px", margin: "md", contents: r.command.split("\n").map((l) => tx_(l, { size: "sm", weight: "bold" })) },
+    tx_("按「對，照這樣記」就會照這樣記，記完一樣可以按「復原」", { size: "xxs", color: MUTE, margin: "md" }),
+  ];
+  return {
+    text: `AI 判斷你是要：\n${r.command}\n（${r.meaning}）`,
+    flex: bubble("AI 幫你整理", "是這個意思嗎？", body, [linkBtn("對，照這樣記", { type: "postback", data: "ai|yes", displayText: "對，照這樣記" }), linkBtn("不是", { type: "postback", data: "ai|no", displayText: "不是" })]),
+  };
+}
+
+export async function askAi(key: string, text: string, ctx: { series: string[]; agents: string[]; lastSeries: string | null; lastAgent: string | null }): Promise<{ command: string | null; meaning: string } | null> {
+  const prompt = [
+    "你是代購記帳 LINE 機器人的翻譯員。把使用者的話改寫成機器人看得懂的「標準寫法」，只能用下面這些格式，不要自己發明：",
+    "1. 記新的採購（多行）：第一行系列、第二行代購、第三行「角色*數量+角色*數量」、最後一行「總共金額」或「已轉金額」",
+    "2. 付錢給代購：「代購 已轉金額」；要指定系列寫「系列 代購 已轉金額」；還剩一點走賣貨便寫「代購 已轉金額 留20賣貨便」",
+    "3. 沒買到：「代購 角色沒買到」",
+    "4. 對完代購（多行）：第一行系列、第二行「代購 角色+角色全砍，其餘已匯款」（可加「，留20賣貨便」）",
+    "5. 代購退錢：「代購 已退款金額」",
+    "6. 整個系列到貨或付清：「系列 已全部到貨」「系列 付款完成」",
+    "7. 賣出：「賣 系列角色 *數量 $價錢 koca」（平台是 koca 或 賣貨便）；上架：「系列\\n角色*數量 koca上架」",
+    "8. 查詢：「系列 庫存」「系列 總結」「系列 賺多少」「還欠多少」「已付款未到貨」「待出貨」「未確認」「在路上」",
+    "規則：系列、代購名稱盡量用下面清單裡的正確寫法；使用者沒說系列或代購時，用「上一次」的；數字照使用者說的，不要自己算或亂填；看不出是要記帳或查詢，command 就給 null。",
+    `系列清單：${ctx.series.join("、") || "（沒有）"}`,
+    `代購清單：${ctx.agents.join("、") || "（沒有）"}`,
+    `上一次的系列：${ctx.lastSeries ?? "（沒有）"}；上一次的代購：${ctx.lastAgent ?? "（沒有）"}`,
+    '只回 JSON：{"command": "標準寫法（多行用 \\n）或 null", "meaning": "用台灣繁體中文一句話說明你理解的意思"}',
+    `使用者說：${text.slice(0, 500)}`,
+  ].join("\n");
+  for (const model of AI_MODELS()) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 15_000);
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { temperature: 0, responseMimeType: "application/json" } }),
+        signal: ac.signal,
+        cache: "no-store",
+      });
+      if (res.status === 404 || res.status === 400) continue; // 模型名稱換了：試下一個
+      if (!res.ok) return null; // 額度用完、暫時連不上：照原本的方式回
+      const j = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+      const out = j.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+      const v = JSON.parse(out.replace(/^```(?:json)?|```$/g, "").trim()) as { command?: string | null; meaning?: string };
+      const command = typeof v.command === "string" ? v.command.replace(/\\n/g, "\n").trim().slice(0, 600) : null;
+      return { command: command || null, meaning: String(v.meaning ?? "").slice(0, 200) };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
 }

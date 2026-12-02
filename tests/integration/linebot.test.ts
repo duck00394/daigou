@@ -541,3 +541,33 @@ describe("LINE 記帳機器人：說明", () => {
     expect(b![1].text).toBe("診所\n小芷\n角色*1+角色*2\n總共0");
   });
 });
+
+describe("LINE 記帳機器人：規則看不懂交給 AI", () => {
+  it("AI 整理成標準寫法，按對才記；沒金鑰就照舊", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      await createProduct(t, actor, { name: "醫生師傅", categoryIds: [c] });
+    });
+    first(await send("U1", "診所\n小芷\n醫生師傅*1\n總共500"));
+    const { vi } = await import("vitest");
+    process.env.GEMINI_API_KEY = "test-key";
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ command: "小芷 已轉500", meaning: "付給小芷 500 元" }) }] } }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const a = first(await send("U1", "我剛剛把小芷的錢都匯過去了，五百塊"));
+      expect(a.text).toContain("AI 判斷你是要：\n小芷 已轉500");
+      expect(await prisma.supplierPayment.count()).toBe(0);
+      const b = first(await tap("U1", "ai|yes"));
+      expect(b.text).toContain("付清");
+      expect(await prisma.supplierPayment.count()).toBe(1);
+      // 「不是」：回到範例
+      first(await send("U1", "我剛剛把小芷的錢都匯過去了，五百塊"));
+      expect(first(await tap("U1", "ai|no")).text).toContain("看不懂");
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.GEMINI_API_KEY;
+    }
+    expect(first(await send("U1", "我剛剛把小芷的錢都匯過去了，五百塊")).text).toContain("看不懂");
+  });
+});
