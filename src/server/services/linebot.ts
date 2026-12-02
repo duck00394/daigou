@@ -2127,7 +2127,9 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
   }
   if (!agent) {
     // 上面自己寫的一行代購名稱（新的代購也可以）：「診所／星願／・護士吊飾娃…」
-    const headLine = lines.slice(0, 3).find((l) => l && !ITEM.test(l) && l.length <= 12 && !/[「」✅❌：:$＄]/.test(l) && (!cat || normalizeKey(l) !== normalizeKey(cat.name)));
+    // 系列那行不算（「診所」對到「診所系列」：一個包含另一個也是系列）
+    const isCatLine = (l: string) => { const a = normalizeKey(l); const c = cat ? normalizeKey(cat.name) : ""; return !!c && !!a && (a === c || (a.length >= 2 && (c.includes(a) || a.includes(c)))); };
+    const headLine = lines.slice(0, 3).find((l) => l && !ITEM.test(l) && l.length <= 12 && !/[「」✅❌：:$＄]/.test(l) && !isCatLine(l));
     // 簡稱（例：yy → YY Select）：給你選，選過以後就記住
     if (headLine) agent = await agentOf(t, headLine, { owner, allowNew: true, newAgents: ev.newAgents });
   }
