@@ -626,8 +626,10 @@ describe("LINE 記帳機器人：代購收款通知整段貼上", () => {
     await tx(async (t) => {
       for (const ch of ["師傅", "兔兔", "栗子", "獅薩"]) for (const ty of ["醫生吊娃", "護士吊娃"]) await createProduct(t, actor, { name: `醫生&護士${ch} ${ty}`, categoryIds: [cat] });
     });
-    first(await send("U1", "診所系列\n星願日本代購 醫生&護士兔兔護士吊娃*1"));
-    await tx((t) => import("@/server/services/ledger").then((m) => m.saveAgentAlias(t, actor, "星願", "星願日本代購")));
+    await tx(async (t) => {
+      await t.supplier.create({ data: { name: "星願日本代購" } });
+      await (await import("@/server/services/ledger")).saveAgentAlias(t, actor, "星願", "星願日本代購");
+    });
     const a = first(await send("U1", `除了貼紙不要記\n${NOTICE}`));
     expect(a.text).toContain("收款通知：診所系列｜星願日本代購");
     expect(a.text).toContain("不記：這種時候！！雷射貼紙組、手機貼紙-這樣就會治好吧");
@@ -803,5 +805,55 @@ describe("LINE 記帳機器人：收款通知對不到系列 → 選或新建；
       vi.unstubAllGlobals();
       delete process.env.GEMINI_API_KEY;
     }
+  });
+});
+
+describe("LINE 記帳機器人：收款通知跟預定的帳對", () => {
+  it("預定記過的不重複記；沒買到、帳上有的砍單；伏見店限定的舞妓對到舞妓", async () => {
+    await bindAs("U1", jing);
+    const kim = await tx(async (t) => {
+      const k = (await saveCategory(t, actor, null, { name: "藝妓&和服 本舖限定" })).id;
+      for (const ch of ["吉伊", "小八", "栗子", "獅薩", "兔兔", "師傅"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 吊娃`, categoryIds: [k] });
+      for (const ch of ["吉伊", "小八", "兔兔"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 舞妓`, categoryIds: [k] });
+      await t.supplier.create({ data: { name: "星願日本代購" } });
+      await (await import("@/server/services/ledger")).saveAgentAlias(t, actor, "星願", "星願日本代購");
+      return k;
+    });
+    // 預定：七隻
+    const pre = first(await send("U1", "藝妓&和服 本舖限定\n星願日本代購 吉伊吊娃605*1 小八吊娃605*1 栗子吊娃605*1 獅薩吊娃605*1 兔兔吊娃605*1 師傅吊娃605*1 吉伊舞妓605*1"));
+    expect(pre.text).toContain("記好了");
+    const notice = `您好～「1113吉伊卡哇本舖新品」的購買結果出來囉
+✅ 購得的商品
+・和服吊飾娃-吉伊 x1　$605
+・和服吊飾娃-小八 x1　$605
+・和服吊飾娃-栗子饅頭 x1　$605
+・和服吊飾娃-獅薩 x1　$605
+❌ 未購得的商品（不收費）
+・和服吊飾娃-兔兔 x1
+・和服吊飾娃-師傅 x1
+・伏見店限定 舞妓吊飾娃-吉伊 x1
+・伏見店限定 舞妓吊飾娃-小八 x1
+・伏見店限定 藝妓吊飾娃-兔兔 x1
+
+💴 商品金額：$2,420
+🚚 日本境內運費平攤：$50
+💰 本次應付金額：$2,470
+（不含二補，商品抵台秤重後會再另外通知）
+・轉帳前請再核對一次；星願無法協助追回`;
+    const a = first(await send("U1", notice));
+    const fx = JSON.stringify(a.flex);
+    expect(fx).toContain("預定時記過了，不重複記");
+    expect(fx).toContain("沒買到、帳上有 → 會砍單");
+    expect(a.text).toContain("砍單：藝妓&和服兔兔 吊娃×1、藝妓&和服師傅 吊娃×1、藝妓&和服吉伊 舞妓×1");
+    expect(a.text).toContain("新記：（沒有）");
+    const r = (await tap("U1", "notice|yes"))!;
+    expect(r[0].text).toContain("砍單");
+    const v = await tx((t) => ledgerView(t, { categoryId: kim, owner: jing }));
+    expect(v.rows.length).toBe(1);
+    expect(v.rows[0].total).toBe(2420);
+    // 復原砍單
+    first(await tap("U1", /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(r[0].flex))![1]));
+    const v2 = await tx((t) => ledgerView(t, { categoryId: kim, owner: jing }));
+    expect(v2.rows[0].total).toBe(605 * 7);
   });
 });

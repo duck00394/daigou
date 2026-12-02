@@ -5,7 +5,7 @@ import { randomInt, randomBytes, createHmac, timingSafeEqual } from "node:crypto
 import { BizError, type Tx } from "@/server/db";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { audit, type Actor } from "./common";
-import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, agentOf, agentExact, saveAgentAlias, matchProductNames, AgentAsk, type Status, type CommitLine, type ResolvedLine } from "./ledger";
+import { previewLedger, getLedgerRules, commitLedger, undoLedger, ledgerView, cutLedger, uncutLedger, refundLedger, unrefundLedger, settleLedger, unsettleLedger, markLedger, unmarkLedger, seriesDone, undoSeriesDone, agentOf, agentExact, saveAgentAlias, matchProductNames, noticeReconcile, AgentAsk, type Status, type CommitLine, type ResolvedLine } from "./ledger";
 import { addProductAlias, saveCategory, listCustomCategoryTypes } from "./catalog";
 import { categoryType } from "@/lib/labels";
 import { seriesProfit } from "./preorder";
@@ -364,11 +364,15 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
   }
   if (kind === "notice") {
     type Extra = { catId: string; name: string; canonical: string };
-    const f = await getJson<{ canonical: string; catId: string; jpShip: number; eventId: string; at: number; extras?: Extra[]; hint?: string }>(t, `linebot:notice:${ev.lineUserId}`);
+    const f = await getJson<{ canonical: string; catId: string; jpShip: number; eventId: string; at: number; extras?: Extra[]; hint?: string; cuts?: { name: string; qty: number }[]; agent?: string; payAfter?: string }>(t, `linebot:notice:${ev.lineUserId}`);
     await del(t, `linebot:notice:${ev.lineUserId}`);
     if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新貼一次。" }];
     if (a !== "yes") return [{ text: f.hint && a === "skip" ? `好，${f.hint}` : "好，沒有記。" }];
-    const out = await ledger(t, { ...ev, eventId: f.eventId }, owner, { text: f.canonical, catId: f.catId, seriesFirst: false, seriesName: null, picks: {}, eventId: f.eventId, at: Date.now(), jpShip: f.jpShip }, appUrl);
+    const out: BotMessage[] = [];
+    // 沒買到、帳上有的：先砍單（有自己的復原）
+    if (f.cuts?.length && f.agent) out.push(await cutCard(t, ev, owner, f.agent, await cutLedger(t, BOT, { owner, agent: f.agent, items: f.cuts.map((c) => ({ text: c.name, qty: c.qty })), categoryId: f.catId }), appUrl));
+    if (f.canonical) out.push(...(await ledger(t, { ...ev, eventId: f.eventId }, owner, { text: f.canonical, catId: f.catId, seriesFirst: false, seriesName: null, picks: {}, eventId: f.eventId, at: Date.now(), jpShip: f.jpShip }, appUrl)));
+    if (f.payAfter) out.push(...((await handleEvent(t, { lineUserId: ev.lineUserId, eventId: `${f.eventId}:pay`, text: f.payAfter, newAgents: ev.newAgents }, appUrl)) ?? []));
     // 同一張通知裡別的系列的商品（例：9090景品）：接著問要不要記
     const [nx, ...rest] = f.extras ?? [];
     if (nx) {
@@ -651,13 +655,15 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
   const undoKey = randomBytes(6).toString("hex");
   await putJson(t, `linebot:undo:${undoKey}`, { ...res, lineUserId: ev.lineUserId, owner });
   const url = `${appUrl}/ledger?cat=${catId}`;
-  return [{ text: summary(cat.name, pv.lines, p.picks), flex: ledgerCard(cat.name, pv.lines, p.picks, undoKey, url), quick: [{ label: "這系列庫存", data: `stock|c|${catId}` }, { label: "庫存", text: "庫存" }] }];
+  // 日本境內運費也算在應付裡（卡片要跟帳上一樣）
+  const shown: (ResolvedLine & { jp?: number })[] = pv.lines.map((l, i) => (i === 0 && (p.jpShip ?? 0) > 0 ? { ...l, total: l.total + p.jpShip!, jp: p.jpShip } : l));
+  return [{ text: summary(cat.name, shown, p.picks), flex: ledgerCard(cat.name, shown, p.picks, undoKey, url), quick: [{ label: "這系列庫存", data: `stock|c|${catId}` }, { label: "庫存", text: "庫存" }] }];
 }
 
 const itemName = (it: ResolvedLine["items"][number], pick: string | undefined) => (pick && pick !== "new" ? (it.candidates.find((c) => c.id === pick)?.name ?? it.text) : (it.productName ?? it.text));
 
 /** 記好了的卡片：一個代購一塊（名稱＋右邊還要轉多少；角色 × 數量、右邊金額）；最下面合計 */
-function ledgerCard(catName: string, lines: ResolvedLine[], picks: Record<string, string>, undoKey: string, url: string) {
+function ledgerCard(catName: string, lines: (ResolvedLine & { jp?: number })[], picks: Record<string, string>, undoKey: string, url: string) {
   const body: Record<string, unknown>[] = [];
   let total = 0;
   let paid = 0;
@@ -680,6 +686,7 @@ function ledgerCard(catName: string, lines: ResolvedLine[], picks: Record<string
       });
     });
     if (l.ship > 0) body.push(pair("賣貨便運費", nt(l.ship), { color: MUTE }, { color: MUTE }));
+    if (l.jp) body.push(pair("日本境內運費", nt(l.jp), { color: MUTE }, { color: MUTE }));
     if (l.extra2 > 0) body.push(pair("二補", nt(l.extra2), { color: MUTE }, { color: MUTE }));
     body.push(pair(`應付 ${nt(l.total)}`, `已轉 ${nt(l.paid)}`, { size: "xs", color: MUTE }, { size: "xs", color: MUTE }));
     if (l.need2) body.push(tx_("需二補", { size: "xs", color: WARN }));
@@ -854,12 +861,16 @@ async function cutItems(t: Tx, ev: BotEvent, owner: string, agent0: string, toks
     return m ? { text: m[1], qty: Number(m[2]) } : { text: x, qty: null };
   });
   const r = await cutLedger(t, BOT, { owner, agent, items });
+  return [await cutCard(t, ev, owner, agent, r, appUrl)];
+}
+
+async function cutCard(t: Tx, ev: BotEvent, owner: string, agent: string, r: Awaited<ReturnType<typeof cutLedger>>, appUrl: string): Promise<BotMessage> {
   const key = randomBytes(6).toString("hex");
   await putJson(t, `linebot:undo:${key}`, { kind: "cut", batchIds: [], orderIds: [], done: r.done.map((d) => ({ batchItemId: d.batchItemId, qty: d.qty })), lineUserId: ev.lineUserId, owner });
   const body: Record<string, unknown>[] = [...r.done.map((d) => pair(`${d.name} × ${d.qty}`, "沒買到", { decoration: "line-through", color: MUTE }, { color: BAD })), ...moneyBody(r.money)];
   const cat = r.done[0]?.categoryId;
   const text = `砍單：${agent}\n${r.done.map((d) => `${d.name}×${d.qty} 沒買到`).join("\n")}\n${moneyText(r.money)}`;
-  return [{ text, flex: bubble("沒買到（砍單）", agent, body, [linkBtn("復原", { type: "postback", data: `undo|${key}`, displayText: "復原" }), linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/ledger${cat ? `?cat=${cat}` : ""}` })]) }];
+  return { text, flex: bubble("沒買到（砍單）", agent, body, [linkBtn("復原", { type: "postback", data: `undo|${key}`, displayText: "復原" }), linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/ledger${cat ? `?cat=${cat}` : ""}` })]) };
 }
 
 async function refund(t: Tx, ev: BotEvent, owner: string, agent0: string, amount: number, appUrl: string): Promise<BotMessage[]> {
@@ -1950,7 +1961,7 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
       }
     }
     if (!agent) {
-      const alias = /([^\s，,。！!]{2,8})無法協助|([^\s，,。！!]{2,8})傳的/.exec(text);
+      const alias = /([^\s，,。！!；;：:、]{2,8})無法協助|([^\s，,。！!；;：:、]{2,8})傳的/.exec(text);
       if (alias) agent = await agentExact(t, (alias[1] ?? alias[2]) as string);
     }
   }
@@ -1985,27 +1996,42 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
   const agentName = agent.replace(/\s+/g, "");
   const hint = payAsk ? `匯完傳：${agentName}${extraGroups.length ? "" : ` ${cat.name}`} 已轉${payAsk[1].replace(/,/g, "")}${restM ? ` 留${restM[1].replace(/,/g, "")}賣貨便` : ""}` : undefined;
   const ship = /日本[^\n]*運費[^\n$＄\d]*[$＄]\s*([\d,]+)/.exec(text);
-  const jpShip = ship ? Number(ship[1].replace(/,/g, "")) : 0;
-  const goods = keep.reduce((a, i) => a + i.price * i.qty, 0);
-  const dropSum = drop.reduce((a, i) => a + i.price * i.qty, 0);
+  const shipAll = ship ? Number(ship[1].replace(/,/g, "")) : 0;
   const due = /應付金額[^\n$＄\d]*[$＄]\s*([\d,]+)/.exec(text);
   // 自己加的「已付4330」：一起記
   const paidM = /(?:^|\n)\s*(?:已付|已轉|已匯)(?:款|帳)?\s*[$＄]?\s*([\d,]+)/.exec(text);
   const paid = paidM && !extraGroups.length ? Number(paidM[1].replace(/,/g, "")) : 0;
   // 「不含二補，商品抵台秤重後會再另外通知」：標需二補
   const need2 = /二補/.test(text);
-  const canonical = `${agent.replace(/\s+/g, "")} ${keep.map((i) => `${i.key}${i.price}*${i.qty}`).join(" ")}${paid ? ` 已轉${paid}` : ""}${need2 ? " 需二補" : ""}`;
+  // 跟帳上對：預定時已經記過的不重複記；沒買到、帳上有的砍單
+  const missedItems = missed.map((m) => {
+    const q = /[xX×✕]\s*(\d+)/.exec(m);
+    const nm = m.replace(/\s*[xX×✕]\s*\d+.*$/, "").replace(/[（(][^）)]*[）)]/g, "").replace(/受注版?/g, "").replace(/\s+/g, "");
+    return { label: m, key: nm.replace(/[-－–]/g, ""), qty: q ? Number(q[1]) : 1 };
+  });
+  const rc = await noticeReconcile(t, { owner, agent, categoryId: cat.id, bought: keep.map((i) => ({ key: i.key, qty: i.qty })), missed: missedItems.map((m) => ({ key: m.key, qty: m.qty })) });
+  const adds = keep.map((i, n) => ({ ...i, add: rc.bought[n].add, already: rc.bought[n].already, hit: rc.bought[n].name })).filter((i) => i.add > 0);
+  const anyOld = rc.bought.some((b) => b.already > 0);
+  // 之前已經記過（運費多半也記了）：運費不再加
+  const jpShip = anyOld ? 0 : shipAll;
+  const goods = adds.reduce((a, i) => a + i.price * i.add, 0);
+  const goodsAll = keep.reduce((a, i) => a + i.price * i.qty, 0);
+  const dropSum = drop.reduce((a, i) => a + i.price * i.qty, 0);
+  const canonical = adds.length ? `${agentName} ${adds.map((i) => `${i.key}${i.price}*${i.add}`).join(" ")}${paid ? ` 已轉${paid}` : ""}${need2 ? " 需二補" : ""}` : "";
   const extras = extraGroups.map((g) => ({ catId: g.cat.id, name: g.cat.name, canonical: `${agentName} ${g.items.map((i) => `${i.key}${i.price}*${i.qty}`).join(" ")}${need2 ? " 需二補" : ""}` }));
   const extraSum = extraGroups.reduce((a, g) => a + g.items.reduce((b, i) => b + i.price * i.qty, 0), 0);
-  await putJson(t, `linebot:notice:${ev.lineUserId}`, { canonical, catId: cat.id, jpShip, eventId: ev.eventId, at: Date.now(), extras, hint });
-  const body: Record<string, unknown>[] = [tx_(`要記的（${keep.length} 項）`, { size: "xs", color: MUTE, weight: "bold" })];
+  // 沒有新記的商品又寫了已付：記完砍單再記付款
+  const payAfter = !adds.length && paid ? `${cat.name} ${agentName} 已轉${paid}` : undefined;
+  await putJson(t, `linebot:notice:${ev.lineUserId}`, { canonical, catId: cat.id, jpShip, eventId: ev.eventId, at: Date.now(), extras, hint, cuts: rc.cuts, agent, payAfter });
+  const body: Record<string, unknown>[] = [tx_(`買到的（${keep.length} 項）`, { size: "xs", color: MUTE, weight: "bold" })];
   // 對到帳上的商品名稱一起列出來，庫存照這個名字算；對不到的記下來時會讓你選
-  const hits = await matchProductNames(t, cat.id, keep.map((i) => i.key));
   for (const [n, i] of keep.entries()) {
+    const b = rc.bought[n];
     body.push(pair(`${i.name} × ${i.qty}`, nt(i.price * i.qty), { size: "sm" }));
-    body.push(tx_(hits[n] ? `→ ${hits[n]}` : "→ 對不到，記下來時會讓你選", { size: "xxs", color: hits[n] ? MUTE : WARN }));
+    const note = !b.name ? "→ 對不到，記下來時會讓你選" : b.already >= i.qty ? `→ ${b.name}（預定時記過了，不重複記）` : b.already > 0 ? `→ ${b.name}（記過 ${b.already} 個，再記 ${b.add} 個）` : `→ ${b.name}（新記）`;
+    body.push(tx_(note, { size: "xxs", color: b.name ? MUTE : WARN }));
   }
-  if (jpShip) body.push(pair("日本境內運費平攤", nt(jpShip), { size: "sm", color: MUTE }, { color: MUTE }));
+  if (shipAll) body.push(pair(jpShip ? "日本境內運費平攤" : "日本境內運費（之前記過，不重複記）", nt(shipAll), { size: "sm", color: MUTE }, { color: MUTE }));
   if (drop.length) {
     body.push(sep());
     body.push(tx_(`不記的（${exc.length ? `有「${exc.join("、")}」的` : `不是「${inc.join("、")}」的`}）`, { size: "xs", color: MUTE, weight: "bold" }));
@@ -2016,27 +2042,34 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
     body.push(tx_(`別的系列：${g.cat.name}（記完這筆再接著記）`, { size: "xs", color: MUTE, weight: "bold" }));
     for (const i of g.items) body.push(pair(`${i.name} × ${i.qty}`, nt(i.price * i.qty), { size: "sm" }));
   }
-  if (missed.length) {
+  if (rc.cuts.length) {
     body.push(sep());
-    body.push(tx_("代購沒買到（不收費、不記）", { size: "xs", color: MUTE, weight: "bold" }));
-    for (const m of missed) body.push(tx_(m, { size: "xs", color: MUTE }));
+    body.push(tx_("沒買到、帳上有 → 會砍單", { size: "xs", color: BAD, weight: "bold" }));
+    for (const c of rc.cuts) body.push(pair(`${c.name} × ${c.qty}`, "砍單", { size: "sm", decoration: "line-through", color: MUTE }, { color: BAD }));
+  }
+  if (rc.missedFree.length) {
+    body.push(sep());
+    body.push(tx_("代購沒買到（帳上沒有，不用處理）", { size: "xs", color: MUTE, weight: "bold" }));
+    for (const m of missedItems.filter((x) => rc.missedFree.includes(x.key))) body.push(tx_(m.label, { size: "xs", color: MUTE }));
   }
   body.push(sep("lg"));
-  body.push(pair("記下來的應付", `NT$ ${nt(goods + jpShip)}`, { weight: "bold" }, { weight: "bold" }));
+  if (anyOld) body.push(pair("通知上的商品", `NT$ ${nt(goodsAll + shipAll)}`, { size: "sm" }, { size: "sm" }));
+  body.push(pair(anyOld ? "這次新記的應付" : "記下來的應付", `NT$ ${nt(goods + jpShip)}`, { weight: "bold" }, { weight: "bold" }));
   if (paid) body.push(pair("已轉", `NT$ ${nt(paid)}`));
   if (need2) body.push(tx_(`不含二補：會標「需二補」，之後通知了傳「${agent} 二補金額」`, { size: "xxs", color: WARN, margin: "sm" }));
   if (extraSum) body.push(pair(`加上別的系列`, `NT$ ${nt(goods + jpShip + extraSum)}`, { size: "sm" }, { size: "sm" }));
   if (totalM) {
     const tt = Number(totalM[1].replace(/,/g, ""));
-    const mine2 = goods + jpShip + extraSum + dropSum;
+    const mine2 = goodsAll + shipAll + extraSum + dropSum;
     body.push(pair("通知上寫總金額", `NT$ ${nt(tt)}${tt === mine2 ? "（對得上）" : `（差 ${nt(Math.abs(tt - mine2))}）`}`, { size: "xs", color: MUTE }, { size: "xs", color: tt === mine2 ? MUTE : WARN }));
   }
   if (hint) body.push(tx_(`還沒記付款。${hint}`, { size: "xxs", color: WARN, margin: "sm", wrap: true }));
   if (due) body.push(pair("通知上寫要付", `NT$ ${due[1]}`, { size: "xs", color: MUTE }, { size: "xs", color: MUTE }));
   if (dropSum) body.push(tx_(`沒記的 NT$${nt(dropSum)} 不在帳上；付款時記「已轉」照實際匯出的金額就好`, { size: "xxs", color: MUTE, margin: "sm" }));
+  if (!adds.length && !rc.cuts.length && !extraGroups.length && !paid) return [{ text: `這張通知的商品，${agent} 在「${cat.name}」都已經記過了，沒有要改的。`, flex: bubble(`收款通知・${cat.name}`, agent, body, [linkBtn("知道了", { type: "postback", data: "notice|no", displayText: "知道了" })]) }];
   return [
     {
-      text: `收款通知：${cat.name}｜${agent}\n要記：${keep.map((i) => `${i.name}×${i.qty}`).join("、")}${extraGroups.map((g) => `\n${g.cat.name}（接著記）：${g.items.map((i) => `${i.name}×${i.qty}`).join("、")}`).join("")}${drop.length ? `\n不記：${drop.map((i) => i.name).join("、")}` : ""}\n記下來的應付 ${nt(goods + jpShip)}`,
+      text: `收款通知：${cat.name}｜${agent}\n新記：${adds.map((i) => `${i.name}×${i.add}`).join("、") || "（沒有）"}${rc.cuts.length ? `\n砍單：${rc.cuts.map((c) => `${c.name}×${c.qty}`).join("、")}` : ""}${extraGroups.map((g) => `\n${g.cat.name}（接著記）：${g.items.map((i) => `${i.name}×${i.qty}`).join("、")}`).join("")}${drop.length ? `\n不記：${drop.map((i) => i.name).join("、")}` : ""}\n${anyOld ? "這次新記的應付" : "記下來的應付"} ${nt(goods + jpShip)}`,
       flex: bubble(`收款通知・${cat.name}`, agent, body, [linkBtn("記下來", { type: "postback", data: "notice|yes", displayText: "記下來" }), linkBtn("取消", { type: "postback", data: "notice|no", displayText: "取消" })]),
     },
   ];

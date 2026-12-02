@@ -20,7 +20,7 @@ const channelOf = (s: string | null | undefined): Channel => (s === "賣貨便" 
 const LEDGER_TAG = "採購帳";
 const itemNote = (batchItemId: string) => `ledger:${batchItemId}`;
 
-type SeriesProduct = { id: string; name: string; estCostTwd: number | null; salePriceTwd: number | null; keys: string[]; bag: string };
+type SeriesProduct = { id: string; name: string; estCostTwd: number | null; salePriceTwd: number | null; keys: string[]; bag: string; pre: string };
 
 async function seriesProducts(t: Tx, categoryId: string): Promise<SeriesProduct[]> {
   const ps = await t.product.findMany({ where: { archivedAt: null, categories: { some: { categoryId } } }, include: { aliases: true, productType: { select: { name: true } } }, orderBy: { name: "asc" } });
@@ -46,6 +46,7 @@ async function seriesProducts(t: Tx, categoryId: string): Promise<SeriesProduct[
       salePriceTwd: p.salePriceTwd,
       keys: [n, ...p.aliases.map((a) => a.normalized)].filter(Boolean),
       bag: (lcp && n.startsWith(lcp) ? n.slice(lcp.length) : n) + normalizeKey(p.productType?.name ?? ""),
+      pre: lcp,
     };
   });
 }
@@ -112,20 +113,29 @@ function findProduct0(ps: SeriesProduct[], text: string): Hit {
   return { status: "none", product: null, candidates: [...new Map([...loose, ...near].map((p) => [p.id, p])).values()].slice(0, 8) };
 }
 
+const GENERIC_STYLE = new Set(["吊娃", "吊飾", "娃娃", "吊飾娃"]);
 function charStyle(ps: SeriesProduct[], k: string): Hit | null {
   if (k.length < 3) return null;
   for (let L = k.length - 1; L >= 2; L--) {
     const tail = k.slice(-L);
-    const style = k.slice(0, -L).replace(/飾/g, "");
+    const style = k.slice(0, -L).replace(/吊飾娃/g, "吊娃");
     if (!style) continue;
     for (const ch of [tail, ...nickVariants(tail)]) {
       const has = ps.filter((p) => p.bag.includes(ch));
       if (!has.length) continue;
-      const score = (p: SeriesProduct) => [...style].filter((c) => p.bag.replace(ch, "").includes(c)).length;
-      const best = Math.max(...has.map(score));
-      const top = has.filter((p) => score(p) === best);
-      if (best > 0 && top.length === 1) return { status: "exact", product: top[0], candidates: top };
-      return { status: "ambiguous", product: null, candidates: (best > 0 ? top : has).slice(0, 8) };
+      // 款式：商品名稱拿掉角色剩下的字（「吊娃」「舞妓」），整段出現在通知的款式字裡才算
+      const part = (p: SeriesProduct) => p.bag.replace(ch, "");
+      const strong = has.filter((p) => part(p).length >= 2 && style.includes(part(p)));
+      const special = strong.filter((p) => !GENERIC_STYLE.has(part(p)));
+      if (special.length === 1) return { status: "exact", product: special[0], candidates: special };
+      if (special.length > 1) return { status: "ambiguous", product: null, candidates: special.slice(0, 8) };
+      if (strong.length === 1) {
+        // 只對到「吊娃」這種通用字：剩下的字（例「伏見店限定」）不是系列名稱裡的字，就是別款，不猜
+        const pre = has[0].pre;
+        const left = [...style.replace(part(strong[0]), "")].filter((c) => !pre.includes(c));
+        if (left.length < 2) return { status: "exact", product: strong[0], candidates: strong };
+      }
+      return { status: "ambiguous", product: null, candidates: (strong.length ? strong : has).slice(0, 8) };
     }
   }
   return null;
@@ -276,6 +286,52 @@ export async function matchProductNames(t: Tx, categoryId: string, names: string
     const h = findProduct(ps, n);
     return h.status === "exact" && h.product ? h.product.name : null;
   });
+}
+
+/** 收款通知跟帳上對：這個代購在這系列已經記過的（預定時記的）不重複記；沒買到、帳上有的要砍 */
+export async function noticeReconcile(t: Tx, input: { owner: string | null; agent: string; categoryId: string; bought: { key: string; qty: number }[]; missed: { key: string; qty: number }[] }) {
+  const ps = await seriesProducts(t, input.categoryId);
+  const prod = (k: string) => {
+    const h = findProduct(ps, k);
+    return h.status === "exact" && h.product ? h.product : null;
+  };
+  const ak = normalizeKey(input.agent);
+  const bs = await t.purchaseBatch.findMany({
+    where: { status: { not: "CANCELLED" }, ...(input.owner ? { orderedById: input.owner } : {}), OR: [{ categoryId: input.categoryId }, { items: { some: { categoryId: input.categoryId } } }] },
+    orderBy: { createdAt: "asc" },
+    select: { categoryId: true, supplier: true, supplierRef: { select: { name: true } }, items: { select: { id: true, productId: true, qty: true, cancelledQty: true, categoryId: true } } },
+  });
+  // 帳上還沒砍的：商品 → 還剩幾個
+  const pool = new Map<string, { batchItemId: string; left: number }[]>();
+  for (const b of bs.filter((x) => normalizeKey(x.supplierRef?.name ?? x.supplier ?? "") === ak))
+    for (const i of b.items) {
+      if ((i.categoryId ?? b.categoryId) !== input.categoryId || i.qty - i.cancelledQty <= 0) continue;
+      pool.set(i.productId, [...(pool.get(i.productId) ?? []), { batchItemId: i.id, left: i.qty - i.cancelledQty }]);
+    }
+  const take = (pid: string, n: number) => {
+    let got = 0;
+    for (const e of pool.get(pid) ?? []) {
+      const q = Math.min(e.left, n - got);
+      e.left -= q;
+      got += q;
+      if (got >= n) break;
+    }
+    return got;
+  };
+  const bought = input.bought.map((b) => {
+    const p = prod(b.key);
+    const already = p ? take(p.id, b.qty) : 0;
+    return { key: b.key, name: p?.name ?? null, already, add: b.qty - already };
+  });
+  const cuts: { name: string; qty: number }[] = [];
+  const missedFree: string[] = [];
+  for (const m of input.missed) {
+    const p = prod(m.key);
+    const q = p ? take(p.id, m.qty) : 0;
+    if (p && q > 0) cuts.push({ name: p.name, qty: q });
+    else missedFree.push(m.key);
+  }
+  return { bought, cuts, missedFree, hasOld: pool.size > 0 };
 }
 
 export async function previewLedger(t: Tx, input: { categoryId: string; text: string; seriesFirst?: boolean }) {
