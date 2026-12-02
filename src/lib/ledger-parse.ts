@@ -28,6 +28,9 @@ const half = (s: string) =>
     .replace(/^\s*[・•●▪︎◦\-－–]+\s*/, "")
     .replace(/\uFE0F/g, "");
 
+/** 看起來是金額、不是代購名稱（「留20賣貨便」「已付1585」）：以前拆錯建出來的代購也不要拿來比對 */
+export const junkAgent = (n: string) => /\d/.test(n) && /賣貨便|運費|已付|已轉|已匯|留|剩|尾款|總額|總共|二補/.test(n);
+
 const num = (s: string) => Number(s.replace(/,/g, ""));
 
 /** 記帳寫法（可以在設定改）：符號、說法 */

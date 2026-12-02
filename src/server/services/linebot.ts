@@ -10,7 +10,7 @@ import { addProductAlias, saveCategory, listCustomCategoryTypes } from "./catalo
 import { categoryType, costKind } from "@/lib/labels";
 import { seriesProfit } from "./preorder";
 import { getPlatformFees } from "./settings";
-import { alt, parseLedger, DEFAULT_RULES, type LedgerRules } from "@/lib/ledger-parse";
+import { alt, junkAgent, parseLedger, DEFAULT_RULES, type LedgerRules } from "@/lib/ledger-parse";
 
 const BOT: Actor = { userId: null };
 const CODE_MIN = 10;
@@ -1963,7 +1963,7 @@ async function aiOrHelp(t: Tx, ev: BotEvent, owner: string, text: string): Promi
     return smartHelp(t, owner, text);
   }
   const mine = await myCats(t, owner);
-  const agents = [...new Set((await t.purchaseBatch.findMany({ where: { orderedById: owner }, orderBy: { createdAt: "desc" }, take: 200, select: { supplier: true, supplierRef: { select: { name: true } } } })).map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter(Boolean))].slice(0, 40);
+  const agents = [...new Set((await t.purchaseBatch.findMany({ where: { orderedById: owner }, orderBy: { createdAt: "desc" }, take: 200, select: { supplier: true, supplierRef: { select: { name: true } } } })).map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter((n) => n && !junkAgent(n)))].slice(0, 40);
   const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
   const lastCat = last?.catId ? mine.find((c) => c.id === last.catId)?.name : null;
   // 帳號、電話這種長數字不傳給 AI
@@ -2109,7 +2109,7 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
     }
   }
   // 代購：通知裡出現的代購名稱（或記住的簡稱）
-  const sup = (await t.supplier.findMany({ select: { name: true } })).map((x) => x.name);
+  const sup = (await t.supplier.findMany({ select: { name: true } })).map((x) => x.name).filter((n) => !junkAgent(n));
   const full = normalizeKey(text);
   let agent: string | null = sup.filter((n) => normalizeKey(n).length >= 2 && full.includes(normalizeKey(n))).sort((a, b) => b.length - a.length)[0] ?? null;
   if (!agent) {

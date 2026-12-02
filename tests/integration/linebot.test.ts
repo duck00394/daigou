@@ -1041,7 +1041,11 @@ describe("LINE 記帳機器人：留20賣貨便＝全部匯款扣 20、剩下走
 describe("LINE 記帳機器人：系列寫簡稱（診所→診所系列）", () => {
   it("診所／yy／醫生兔兔*1$570…已付1585 留20賣貨便：代購是 yy，不是診所", async () => {
     await bindAs("U1", jing);
-    await tx((t) => t.supplier.create({ data: { name: "YY Select" } }));
+    // 以前拆錯建出來的代購「留20賣貨便」：不能被當成代購
+    await tx(async (t) => {
+      await t.supplier.create({ data: { name: "YY Select" } });
+      await t.supplier.create({ data: { name: "留20賣貨便" } });
+    });
     const q = first(await send("U1", "診所\nyy\n醫生兔兔*1$570\n護士兔兔*1$570\n小甲蟲*1$465\n\n已付1585 留20賣貨便"));
     expect(JSON.stringify(q)).toContain("YY Select");
     const a = first(await tap("U1", "afix|0"));

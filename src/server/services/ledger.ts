@@ -4,7 +4,7 @@
 import { BizError, type Tx } from "@/server/db";
 import { audit, type Actor } from "./common";
 import { normalizeKey, similarity } from "@/lib/normalize";
-import { parseLedger, DEFAULT_RULES, type LedgerLine, type LedgerRules, type Mark } from "@/lib/ledger-parse";
+import { parseLedger, junkAgent, DEFAULT_RULES, type LedgerLine, type LedgerRules, type Mark } from "@/lib/ledger-parse";
 import { createBatch, addBatchCost, deleteBatch, deleteBatchCost } from "./purchase";
 import { addSupplierPayment } from "./supplier-payments";
 import { createProduct } from "./catalog";
@@ -395,6 +395,7 @@ export async function commitLedger(t: Tx, actor: Actor, input: { categoryId: str
   const created = new Map<string, string>(); // 這次新建的商品：同名只建一次
   for (const l of input.lines) {
     if (!l.agent.trim()) throw new BizError("有一行沒有代購名稱");
+    if (junkAgent(l.agent)) throw new BizError(`「${l.agent}」看起來是金額，不是代購名稱。代購名稱要寫在最前面`);
     const items: { productId: string; qty: number; unitCost: number; mark: Mark }[] = [];
     for (const it of l.items) {
       let pid = it.productId;
@@ -1133,7 +1134,7 @@ export async function saveAgentAlias(t: Tx, actor: Actor, typed: string, name: s
 export async function agentExact(t: Tx, typed: string): Promise<string | null> {
   const k = normalizeKey(typed);
   if (!k) return null;
-  const sup = await t.supplier.findMany({ select: { name: true } });
+  const sup = (await t.supplier.findMany({ select: { name: true } })).filter((s) => !junkAgent(s.name));
   const hit = sup.find((s) => normalizeKey(s.name) === k);
   if (hit) return hit.name;
   const alias = (await agentAliasMap(t))[k];
@@ -1151,7 +1152,7 @@ export async function agentOf(t: Tx, typed: string, opts: { owner: string | null
   const k = normalizeKey(typed);
   if (opts.newAgents?.some((x) => normalizeKey(x) === k)) return typed;
   const mine = opts.owner ? await t.purchaseBatch.findMany({ where: { orderedById: opts.owner }, orderBy: { createdAt: "desc" }, select: { supplier: true, supplierRef: { select: { name: true } } } }) : [];
-  const names = [...new Set([...mine.map((b) => b.supplierRef?.name ?? b.supplier ?? ""), ...(await t.supplier.findMany({ where: { active: true }, select: { name: true } })).map((s) => s.name)].filter(Boolean))];
+  const names = [...new Set([...mine.map((b) => b.supplierRef?.name ?? b.supplier ?? ""), ...(await t.supplier.findMany({ where: { active: true }, select: { name: true } })).map((s) => s.name)].filter((n) => n && !junkAgent(n)))];
   const cand = names.filter((n) => {
     const nk = normalizeKey(n);
     return (k.length >= 1 && nk.includes(k)) || (nk.length >= 2 && k.includes(nk)) || (k.length >= 2 && (subseq(k, nk) || similarity(nk, k) >= 0.6));
