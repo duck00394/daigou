@@ -451,10 +451,10 @@ describe("LINE 記帳機器人：常用問法", () => {
     first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃*3 已轉1000"));
     first(await send("U1", "賣 ANA吉伊吊娃 *1 $800 koca"));
     const due = first(await send("U1", "還欠多少"));
-    expect(due.text).toContain("ANA｜星願日本代購：還要轉 800");
-    expect(first(await send("U1", "欠誰錢？")).text).toContain("還要轉 800");
-    expect(first(await send("U1", "ANA 還沒付")).text).toContain("還要轉 800");
-    expect(first(await send("U1", "星願 還欠多少")).text).toContain("星願日本代購：還要轉 800");
+    expect(due.text).toContain("星願日本代購 800\n　ANA 800");
+    expect(first(await send("U1", "欠誰錢？")).text).toContain("星願日本代購 800");
+    expect(first(await send("U1", "ANA 還沒付")).text).toContain("星願日本代購 800");
+    expect(first(await send("U1", "星願 還欠多少")).text).toContain("星願日本代購 800");
     expect(first(await send("U1", "待出貨")).text).toContain("ANA｜吉伊 吊娃：1 隻");
     expect(first(await send("U1", "誰還沒寄")).text).toContain("待出貨");
     expect(first(await send("U1", "在路上")).text).toContain("沒到 3 隻");
@@ -913,5 +913,62 @@ describe("LINE 記帳機器人：日本境內運費", () => {
     const r = (await tap("U1", "notice|yes"))!;
     expect(r.map((m) => m.text).join("\n")).toContain("38 → 50");
     expect(await total()).toBe(1260);
+  });
+});
+
+describe("LINE 記帳機器人：還欠多少 按按鈕付款、改運費", () => {
+  it("一個代購一塊、底下列系列；點了付清、付其他金額（只打數字）、改日本運費", async () => {
+    await bindAs("U1", jing);
+    const [ana, cl] = await tx(async (t) => {
+      const a = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      await createProduct(t, actor, { name: "ANA吉伊 吊娃", categoryIds: [a] });
+      await createProduct(t, actor, { name: "醫生師傅", categoryIds: [c] });
+      return [a, c];
+    });
+    first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃600*2"));
+    first(await send("U1", "診所\n星願日本代購 醫生師傅500*1"));
+    const due = first(await send("U1", "還欠多少"));
+    expect(due.text).toContain("星願日本代購 1,700\n　ANA 1,200\n　診所 500");
+    expect(JSON.stringify(due.flex)).toContain(`owe|s|${cl}|星願日本代購`);
+    // 點代購：全部付清、各系列
+    const a = first(await tap("U1", "owe|a|all|星願日本代購"));
+    expect(a.quick!.map((q) => q.label)).toEqual(expect.arrayContaining(["全部付清 1,700", "付其他金額", "ANA 1,200", "診所 500"]));
+    // 點系列 → 付其他金額 → 只打數字
+    const s = first(await tap("U1", `owe|s|${ana}|星願日本代購`));
+    expect(s.quick!.map((q) => q.label)).toEqual(["付清 1,200", "付其他金額", "改日本運費", "看還沒到的"]);
+    expect(first(await tap("U1", `owe|amt|${ana}|星願日本代購`)).text).toContain("只打數字");
+    const p = first(await send("U1", "1000"));
+    expect(p.text).toContain("1,000");
+    const total = async (c: string) => (await tx((t) => ledgerView(t, { categoryId: c, owner: jing }))).totals.due;
+    expect(await total(ana)).toBe(200);
+    // 改日本運費 → 只打數字
+    first(await tap("U1", `owe|jp|${ana}|星願日本代購`));
+    expect(first(await send("U1", "50")).text).toContain("日本境內運費");
+    expect(await total(ana)).toBe(250);
+    // 付清診所
+    first(await tap("U1", `owe|full|${cl}|星願日本代購`));
+    expect(await total(cl)).toBe(0);
+    expect(await total(ana)).toBe(250);
+  });
+  it("庫存卡多一格缺貨", async () => {
+    await bindAs("U1", jing);
+    const [c, pid] = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "ANA" })).id;
+      const p = await createProduct(t, actor, { name: "ANA吉伊 吊娃", categoryIds: [c] });
+      return [c, p.id];
+    });
+    first(await send("U1", "ANA\n星願日本代購 ANA吉伊吊娃600*1"));
+    // 客人訂了 3 隻（APP 上的訂單），手上只會有 1 隻 → 缺 2
+    await tx(async (t) => {
+      const { createOrder } = await import("@/server/services/orders");
+      const { resolveBuyer } = await import("@/server/services/quick-sale");
+      const b = await resolveBuyer(t, actor, "小明");
+      const o = await createOrder(t, actor, { buyerId: b.id, source: "MANUAL", confirmation: "CONFIRMED", items: [{ productId: pid, qty: 3, unitPrice: 800, categoryId: c }] });
+      await t.orderItem.updateMany({ where: { orderId: o.id }, data: { ownerKey: jing } });
+    });
+    const st = first(await send("U1", "ANA 庫存"));
+    expect(st.text).toContain("缺貨 2");
+    expect(JSON.stringify(st.flex)).toContain("缺貨");
   });
 });

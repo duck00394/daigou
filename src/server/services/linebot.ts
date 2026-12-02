@@ -262,7 +262,19 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
     }
     if (/^取消$/.test(text)) {
       await del(t, `linebot:pending:${ev.lineUserId}`);
+      await del(t, `linebot:await:${ev.lineUserId}`);
       return [{ text: "好，剛剛那筆不記了。" }];
+    }
+    // 按了「付其他金額」「改日本運費」之後只打數字
+    const aw = await getJson<{ kind: "pay" | "jp"; catId: string | null; agent: string; at: number }>(t, `linebot:await:${ev.lineUserId}`);
+    const num = /^([\d,]+)\s*元?\s*(?:(?:留|剩)\s*([\d,]+)\s*元?\s*(?:走|用)?\s*賣貨便)?$/.exec(text);
+    if (aw && num && Date.now() - aw.at <= PENDING_MIN * 60_000) {
+      await del(t, `linebot:await:${ev.lineUserId}`);
+      const cn = aw.catId ? ((await t.category.findUnique({ where: { id: aw.catId }, select: { name: true } }))?.name ?? "") : "";
+      const ag = aw.agent.replace(/\s+/g, "");
+      const n = num[1].replace(/,/g, "");
+      if (aw.kind === "jp") return (await tryJpShip(t, ev, owner, `${cn ? `${cn} ` : ""}${ag} 境內運${n}`, appUrl)) ?? [{ text: "沒有改成功，請重新按一次。" }];
+      return (await handleEvent(t, { ...ev, text: `${cn ? `${cn}\n` : ""}${ag} 已轉${n}${num[2] ? ` 留${num[2].replace(/,/g, "")}賣貨便` : ""}`, allSeries: !aw.catId }, appUrl)) ?? [];
     }
     // 已付款、還沒到貨：「已付款未到貨」「付了沒到」「鎌倉 已付未到」
     const pu = text.match(/^(.*?)\s*(?:已付款?|已轉帳?|付了|付清|已付清)\s*(?:但|，|,)?\s*(?:未|沒|還沒|尚未)(?:有)?(?:到貨|到|收到)(?:的)?(?:有哪些|有什麼|嗎|？|\?)*$/s) ?? text.match(/^(.*?)\s*(?:未到貨|還沒到)(?:但|，|,)?\s*(?:已付款?|已付|付了)(?:的)?(?:有哪些|嗎|？|\?)*$/s);
@@ -451,6 +463,36 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     }
     await undoLedger(t, BOT, { batchIds: u.batchIds, orderIds: u.orderIds });
     return [{ text: `復原了，剛剛記的 ${u.batchIds.length} 個代購都刪掉了。` }];
+  }
+  if (kind === "owe") {
+    // 還欠多少：點代購、點系列 → 付清／付其他金額／改日本運費
+    const rest = data.split("|");
+    const catId = rest[2] && rest[2] !== "all" ? rest[2] : null;
+    const agent = rest.slice(3).join("|");
+    const mine = await myCats(t, owner);
+    const rows = (await agentRows(t, owner, mine)).filter((r) => r.agent === agent && (!catId || r.catId === catId));
+    const due = rows.reduce((x, r) => x + r.total - r.paid, 0);
+    const cn = catId ? (mine.find((c) => c.id === catId)?.name ?? "") : "";
+    const ag = agent.replace(/\s+/g, "");
+    if (a === "a" || a === "s") {
+      const open = rows.filter((r) => r.total - r.paid > 0);
+      const head = catId ? `${agent}｜${cn}\n應付 ${nt(rows[0]?.total ?? 0)}　已轉 ${nt(rows[0]?.paid ?? 0)}　${due > 0 ? `還要轉 ${nt(due)}` : due < 0 ? `代購要退 ${nt(-due)}` : "付清"}` : `${agent} 還要轉 NT$${nt(due)}\n${open.map((r) => `・${r.cat} ${nt(r.total - r.paid)}`).join("\n")}`;
+      const q: QuickItem[] = [];
+      if (due > 0) q.push({ label: cut(`${catId ? "付清" : "全部付清"} ${nt(due)}`, 20), data: `owe|full|${catId ?? "all"}|${agent}` });
+      q.push({ label: "付其他金額", data: `owe|amt|${catId ?? "all"}|${agent}` });
+      if (catId) q.push({ label: "改日本運費", data: `owe|jp|${catId}|${agent}` }, { label: "看還沒到的", data: `pna|${catId}|${agent}` });
+      else for (const r of open.slice(0, 9)) q.push({ label: cut(`${r.cat} ${nt(r.total - r.paid)}`, 20), data: `owe|s|${r.catId}|${agent}` });
+      return [{ text: `${head}\n\n要做什麼？按下面的按鈕`, quick: q }];
+    }
+    if (a === "full") {
+      if (due <= 0) return [{ text: "這筆已經付清了。" }];
+      return (await handleEvent(t, { lineUserId: ev.lineUserId, eventId: `owe:${ev.eventId}`, text: `${cn ? `${cn}\n` : ""}${ag} 已轉${due}`, newAgents: ev.newAgents, allSeries: !catId }, appUrl)) ?? [];
+    }
+    if (a === "amt" || a === "jp") {
+      await putJson(t, `linebot:await:${ev.lineUserId}`, { kind: a === "jp" ? "jp" : "pay", catId, agent, at: Date.now() });
+      return [{ text: a === "jp" ? `${agent}${cn ? `｜${cn}` : ""} 的日本境內運費是多少？\n只打數字就好，例：50` : `匯給 ${agent}${cn ? `（${cn}）` : "（全部系列一起）"}多少？\n只打數字就好，例：2470\n還有一點走賣貨便可以打：2430 留40賣貨便` }];
+    }
+    return null;
   }
   if (kind === "pna") {
     const c = await t.category.findUnique({ where: { id: a }, select: { id: true, name: true } });
@@ -739,7 +781,9 @@ function summary(catName: string, lines: ResolvedLine[], picks: Record<string, s
 // ── 查庫存（只看自己的） ──
 
 type Char = Awaited<ReturnType<typeof ledgerView>>["chars"][number];
-const charLine = (c: Char) => `${c.name} 庫存${c.left}・客訂${c.demand}・未確認${c.unsure}${detail(c) ? `（${detail(c)}）` : ""}`;
+/** 缺貨：客人訂了，現有＋一定到也不夠給的 */
+const short = (c: Char) => Math.max(0, -c.left);
+const charLine = (c: Char) => `${c.name} 庫存${Math.max(0, c.left)}・客訂${c.demand}${short(c) ? `・缺貨${short(c)}` : ""}・未確認${c.unsure}${detail(c) ? `（${detail(c)}）` : ""}`;
 
 /** 角色名稱去掉前面的系列名（「ANA小桃 吊娃」→「小桃 吊娃」），卡片才不會擠 */
 function shortName(name: string, series: string) {
@@ -764,7 +808,7 @@ const num0 = (n: number, c: string = INK) => tx_(String(n), { flex: 2, align: "e
 /** 庫存卡：角色｜庫存｜客訂｜未確認（跟 APP 庫存頁一樣算），在哪個平台賣的寫在角色下面小字 */
 function stockRows(chars0: Char[], series: string | null) {
   const chars = chars0.filter(shown);
-  const head = { type: "box", layout: "horizontal", spacing: "md", ...headPad, contents: [tx_("角色", { flex: 5, size: "xxs", color: MUTE }), ...["庫存", "客訂", "未確認"].map((h) => tx_(h, { flex: 2, size: "xxs", color: MUTE, align: "end", wrap: false }))] };
+  const head = { type: "box", layout: "horizontal", spacing: "md", ...headPad, contents: [tx_("角色", { flex: 5, size: "xxs", color: MUTE }), ...["庫存", "客訂", "缺貨", "未確認"].map((h) => tx_(h, { flex: 2, size: "xxs", color: MUTE, align: "end", wrap: false }))] };
   const rows = chars.map((x, i) => ({
     type: "box",
     layout: "horizontal",
@@ -772,16 +816,23 @@ function stockRows(chars0: Char[], series: string | null) {
     ...zebra(i),
     contents: [
       { type: "box", layout: "vertical", flex: 5, contents: [tx_(series ? shortName(x.name, series) : x.name), ...(detail(x) ? [tx_(detail(x), { size: "xxs", color: MUTE })] : [])] },
-      num0(x.left, x.left < 0 ? BAD : INK),
+      num0(Math.max(0, x.left)),
       num0(x.demand, ROSE),
+      num0(short(x), BAD),
       num0(x.unsure, WARN),
     ],
   }));
-  return [head, sep("sm"), ...rows.slice(0, 30), ...(rows.length > 30 ? [tx_(`……還有 ${rows.length - 30} 個角色，打開 APP 看`, { size: "xs", color: MUTE })] : [])];
+  return [
+    head,
+    sep("sm"),
+    ...rows.slice(0, 30),
+    ...(rows.length > 30 ? [tx_(`……還有 ${rows.length - 30} 個角色，打開 APP 看`, { size: "xs", color: MUTE })] : []),
+    tx_("缺貨＝客人訂了，現有加一定到的也不夠給；未確認＝跟代購訂了，代購還沒說買到沒", { size: "xxs", color: MUTE, margin: "md", wrap: true }),
+  ];
 }
 
 const sum = (cs: Char[], f: (c: Char) => number) => cs.reduce((a, c) => a + f(c), 0);
-const totalsLine = (cs: Char[]) => `庫存 ${sum(cs, (c) => Math.max(0, c.left))}・客訂 ${sum(cs, (c) => c.demand)}・未確認 ${sum(cs, (c) => c.unsure)}`;
+const totalsLine = (cs: Char[]) => `庫存 ${sum(cs, (c) => Math.max(0, c.left))}・客訂 ${sum(cs, (c) => c.demand)}${sum(cs, short) ? `・缺貨 ${sum(cs, short)}` : ""}・未確認 ${sum(cs, (c) => c.unsure)}`;
 
 async function seriesBlock(t: Tx, owner: string, c: Cat) {
   const v = await ledgerView(t, { categoryId: c.id, owner });
@@ -1611,6 +1662,31 @@ async function agentRows(t: Tx, owner: string, cats: Cat[]) {
   return [...map.values()].sort((a, b) => a.order - b.order);
 }
 
+/** 還要轉：一個代購一塊（代購名稱＋合計），底下列有哪些系列要付；點代購或系列可以付款、改運費 */
+function dueCard(rows: Awaited<ReturnType<typeof agentRows>>, title: string, appUrl: string): BotMessage {
+  const groups = new Map<string, typeof rows>();
+  for (const r of rows) groups.set(r.agent, [...(groups.get(r.agent) ?? []), r]);
+  const list = [...groups.entries()].map(([agent, rs0]) => ({ agent, rs: [...rs0].sort((a, b) => b.total - b.paid - (a.total - a.paid)), due: rs0.reduce((a, r) => a + r.total - r.paid, 0) })).sort((a, b) => b.due - a.due);
+  const total = list.reduce((a, g) => a + g.due, 0);
+  const body: Record<string, unknown>[] = [];
+  list.slice(0, 15).forEach((g, i) => {
+    body.push({
+      type: "box",
+      layout: "vertical",
+      ...zebra(i),
+      spacing: "xs",
+      contents: [
+        { type: "box", layout: "horizontal", action: { type: "postback", label: cut(g.agent, 20), data: `owe|a|all|${g.agent}`.slice(0, 300), displayText: `${g.agent} 還要轉` }, contents: [tx_(g.agent, { flex: 5, weight: "bold", color: ROSE, wrap: false }), tx_(nt(g.due), { flex: 3, align: "end", weight: "bold", color: ROSE, wrap: false })] },
+        ...g.rs.map((r) => ({ type: "box", layout: "horizontal", paddingStart: "10px", action: { type: "postback", label: cut(r.cat, 20), data: `owe|s|${r.catId}|${g.agent}`.slice(0, 300), displayText: `${g.agent}｜${r.cat}` }, contents: [tx_(r.cat || "（沒有系列）", { flex: 5, size: "xs", color: MUTE, wrap: false }), tx_(nt(r.total - r.paid), { flex: 3, size: "xs", align: "end", color: INK, wrap: false })] })),
+      ],
+    });
+  });
+  if (list.length > 15) body.push(tx_(`……還有 ${list.length - 15} 個代購，打開 APP 看`, { size: "xs", color: MUTE }));
+  body.push(sep("lg"), pair(`合計 ${list.length} 個代購`, `NT$ ${nt(total)}`, { weight: "bold" }, { weight: "bold", color: ROSE }), tx_("點代購或系列：付清、付其他金額、改日本運費", { size: "xxs", color: MUTE, margin: "sm" }));
+  const text = `還要轉（${title}）：\n${list.map((g) => `${g.agent} ${nt(g.due)}\n${g.rs.map((r) => `　${r.cat} ${nt(r.total - r.paid)}`).join("\n")}`).join("\n")}\n合計 ${nt(total)}`;
+  return { text, flex: bubble("還要轉", title, body, [linkBtn("打開 APP 看", { type: "uri", uri: `${appUrl}/payables` })]) };
+}
+
 async function tryQuestion(t: Tx, owner: string, text: string, appUrl: string): Promise<BotMessage[] | null> {
   if (/\n/.test(text.trim()) || text.length > 30) return null;
   // 有金額的是在記帳，不是在問
@@ -1638,16 +1714,21 @@ async function tryQuestion(t: Tx, owner: string, text: string, appUrl: string): 
   }
   const title = agentQ ?? (q ? cats.map((c) => c.name).join("、") : "全部系列");
   const rowsOf = async () => (await agentRows(t, owner, cats)).filter((r) => !agentQ || r.agent === agentQ);
-  if (kind === "due" || kind === "owed") {
-    const rows = (await rowsOf()).filter((r) => (kind === "due" ? r.total - r.paid > 0 : r.paid - r.total > 0));
-    if (!rows.length) return [{ text: kind === "due" ? "代購的錢都付清了。" : "沒有代購要退錢。" }];
+  if (kind === "due") {
+    const rows = (await rowsOf()).filter((r) => r.total - r.paid > 0);
+    if (!rows.length) return [{ text: "代購的錢都付清了。" }];
+    return [dueCard(rows, title, appUrl)];
+  }
+  if (kind === "owed") {
+    const rows = (await rowsOf()).filter((r) => r.paid - r.total > 0);
+    if (!rows.length) return [{ text: "沒有代購要退錢。" }];
     const sumv = rows.reduce((a, r) => a + Math.abs(r.total - r.paid), 0);
-    const label = kind === "due" ? "還要轉" : "代購要退";
+    const label = "代購要退";
     const text2 = `${label}：\n${rows.map((r) => `${r.cat}｜${r.agent}：${label} ${nt(Math.abs(r.total - r.paid))}`).join("\n")}\n合計 ${nt(sumv)}`;
     return [
       {
         text: text2,
-        flex: listCard(label, title, [["系列／代購", 6], ["應付", 3], ["已轉", 3], [label, 3]], rows.map((r) => ({ main: r.agent, sub: r.cat, cols: [{ text: nt(r.total) }, { text: nt(r.paid) }, { text: nt(Math.abs(r.total - r.paid)), color: kind === "due" ? ROSE : WARN, bold: true }] })), [pair(`合計 ${rows.length} 筆`, `NT$ ${nt(sumv)}`, { weight: "bold" }, { weight: "bold", color: kind === "due" ? ROSE : WARN })], appUrl, "/payables"),
+        flex: listCard(label, title, [["系列／代購", 6], ["應付", 3], ["已轉", 3], [label, 3]], rows.map((r) => ({ main: r.agent, sub: r.cat, cols: [{ text: nt(r.total) }, { text: nt(r.paid) }, { text: nt(Math.abs(r.total - r.paid)), color: WARN, bold: true }] })), [pair(`合計 ${rows.length} 筆`, `NT$ ${nt(sumv)}`, { weight: "bold" }, { weight: "bold", color: WARN })], appUrl, "/payables"),
       },
     ];
   }
