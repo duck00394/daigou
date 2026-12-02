@@ -291,7 +291,7 @@ export async function matchProductNames(t: Tx, categoryId: string, names: string
 }
 
 /** 收款通知跟帳上對：這個代購在這系列已經記過的（預定時記的）不重複記；沒買到、帳上有的要砍 */
-export async function noticeReconcile(t: Tx, input: { owner: string | null; agent: string; categoryId: string; bought: { key: string; qty: number }[]; missed: { key: string; qty: number }[] }) {
+export async function noticeReconcile(t: Tx, input: { owner: string | null; agent: string; categoryId: string; bought: { key: string; qty: number }[]; missed: { key: string; qty: number }[]; restMissed?: boolean }) {
   const ps = await seriesProducts(t, input.categoryId);
   const ak = normalizeKey(input.agent);
   const bs = await t.purchaseBatch.findMany({
@@ -346,6 +346,20 @@ export async function noticeReconcile(t: Tx, input: { owner: string | null; agen
     const q = take(m.ids, mi.qty);
     if (q > 0) cuts.push({ name: before.find((x) => x.left > 0)?.name ?? m.p!.name, qty: q });
     else missedFree.push(mi.key);
+  }
+  // 「其他都沒買到」：帳上還沒對到的（預定時記的）全部砍
+  if (input.restMissed) {
+    const rest = new Map<string, number>();
+    for (const e of pool) {
+      if (e.left <= 0) continue;
+      rest.set(e.name, (rest.get(e.name) ?? 0) + e.left);
+      e.left = 0;
+    }
+    for (const [name, qty] of rest) {
+      const c = cuts.find((x) => x.name === name);
+      if (c) c.qty += qty;
+      else cuts.push({ name, qty });
+    }
   }
   // 帳上還有、但這次通知沒對到的錢（可能是同一批但名稱對不起來）
   const { batchPaySummary } = await import("./batch-ops");

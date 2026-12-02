@@ -1057,3 +1057,26 @@ describe("LINE 記帳機器人：系列寫簡稱（診所→診所系列）", ()
     expect(v.rows[0].paid).toBe(1585);
   });
 });
+
+describe("LINE 記帳機器人：收款通知寫「其他都沒買到」", () => {
+  it("預定時記的、這次沒列到的都砍；已付1585 留20賣貨便 → 不算欠", async () => {
+    await bindAs("U1", jing);
+    const clinic = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const nm of ["醫生兔兔", "醫生師傅", "護士栗子", "小甲蟲", "護士兔兔"]) await createProduct(t, actor, { name: nm, categoryIds: [c] });
+      await t.supplier.create({ data: { name: "星願" } });
+      return c;
+    });
+    expect(first(await send("U1", "診所\n星願 醫生兔兔570 醫生師傅570 護士栗子570 小甲蟲465 護士兔兔570")).text).toContain("記好了");
+    const a = first(await send("U1", "診所\n星願\n醫生兔兔*1$570\n護士栗子*1$570\n小甲蟲*1$465\n其他都沒買到\n已付1585 留20賣貨便"));
+    expect(a.text).toContain("砍單：");
+    expect(a.text).toContain("醫生師傅×1");
+    expect(a.text).toContain("護士兔兔×1");
+    await tap("U1", "notice|yes");
+    const v = await tx((t) => ledgerView(t, { categoryId: clinic, owner: jing }));
+    expect(v.totals.total).toBe(1605);
+    expect(v.totals.paid).toBe(1585);
+    expect(v.totals.due).toBe(0);
+    expect(v.totals.keep).toBe(20);
+  });
+});

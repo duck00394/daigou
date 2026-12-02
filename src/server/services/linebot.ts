@@ -2174,7 +2174,9 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
     const nm = m.replace(/\s*[xX×✕]\s*\d+.*$/, "").replace(/[（(][^）)]*[）)]/g, "").replace(/受注版?/g, "").replace(/\s+/g, "");
     return { label: m, key: nm.replace(/[-－–]/g, ""), qty: q ? Number(q[1]) : 1 };
   });
-  const rc = await noticeReconcile(t, { owner, agent, categoryId: cat.id, bought: keep.map((i) => ({ key: i.key, qty: i.qty })), missed: missedItems.map((m) => ({ key: m.key, qty: m.qty })) });
+  // 「其他都沒買到」「其餘未購得」：帳上預定、這次沒列到的都砍（只寫「除了貼紙不要記」時不算，那些是不要記、不是沒買到）
+  const restMissed = /(其他|其餘|其它|剩下|剩餘|剩的|其他的)\s*(的)?\s*(都|全部|全)?\s*(沒有?買到|未買到|未購得|沒搶到|沒有搶到|被砍|砍單|砍掉)/.test(text) && !drop.length;
+  const rc = await noticeReconcile(t, { owner, agent, categoryId: cat.id, bought: keep.map((i) => ({ key: i.key, qty: i.qty })), missed: missedItems.map((m) => ({ key: m.key, qty: m.qty })), restMissed });
   const adds = keep.map((i, n) => ({ ...i, add: rc.bought[n].add, already: rc.bought[n].already, hit: rc.bought[n].name })).filter((i) => i.add > 0);
   const anyOld = rc.bought.some((b) => b.already > 0);
   // 之前已經記過：運費不再加一筆；帳上的運費跟通知不一樣就改成通知的
