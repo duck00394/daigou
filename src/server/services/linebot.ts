@@ -220,7 +220,12 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
     if (ev.postback) return await onPostback(t, ev, owner, ev.postback, appUrl);
     if (!text) return null;
     const rules = await getLedgerRules(t);
-    if (/^(說明|怎麼用|幫助|help|\?|？)$/i.test(text)) return [help(op.name, rules)];
+    if (/^(說明|怎麼用|幫助|help|\?|？)$/i.test(text)) return [helpMenu(op.name)];
+    const hm = text.match(/^說明\s*(.+)$/);
+    if (hm) {
+      const k = (Object.keys(HELP) as HelpKey[]).find((x) => HELP[x].title.includes(hm[1].trim()) || hm[1].includes(HELP[x].title.slice(0, 2)));
+      if (k) return helpTopic(k, await helpCtx(t, ev, owner), rules);
+    }
     if (/^取消$/.test(text)) {
       await del(t, `linebot:pending:${ev.lineUserId}`);
       return [{ text: "好，剛剛那筆不記了。" }];
@@ -286,46 +291,9 @@ async function bind(t: Tx, ev: BotEvent, code: string): Promise<BotMessage[]> {
   await putJson(t, `linebot:bind:${ev.lineUserId}`, { operatorId: op.id, name: ev.displayName ?? "LINE", at: Date.now() });
   await del(t, key);
   await audit(t, BOT, "linebot.bind", "Operator", op.id, {});
-  const h = help("", await getLedgerRules(t));
-  return [{ ...h, text: `綁好了，之後在這裡記的、查的都是「${op.name}」的。\n\n${h.text}` }];
+  return [{ text: `綁好了，之後在這裡記的、查的都是「${op.name}」的。` }, helpMenu(op.name)];
 }
 
-function help(name: string, r: LedgerRules = DEFAULT_RULES): BotMessage {
-  return {
-    text: [
-      ...(name ? [`（${name}）`] : []),
-      "記帳：第一行寫系列，下面一行一個代購",
-      "例：",
-      "野餐系列",
-      `QQ 護士兔兔 獅薩*2 ${r.paid[0]}1750 20${r.ship[0]}`,
-      `讀品 醫生兔兔 750*2+${r.koca[0]}小甲蟲 ${r.paid[0]}1900`,
-      "",
-      "*2＝買兩隻、角色後面寫數字＝這家的單價",
-      `${r.koca[0]}＝KOCA 上架、${r.myship[0]}＝賣貨便上架、${r.sold[0]}＝已賣掉`,
-      "同一個系列可以不寫第一行，會記在上一次的系列",
-      "",
-      "一塊一塊寫：代購一行、系列一行，下面「品項 792/只 吉伊*1+兔兔*2」",
-      "",
-      `沒買到：QQ 醫生師傅${r.cut[0]}（*2＝砍兩隻）`,
-      "對完代購：YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便",
-      "付錢：星願 ANA 已付清3165 尾款65賣貨便",
-      `代購退錢：QQ ${r.refund[0]}500`,
-      "整個系列：寶寶一番賞 已全部到貨 付款完成",
-      "",
-      "賣出：賣 鎌倉吉伊大佛 *1 $900 koca（也可以：koca上架、賣貨便上架、下架）",
-      "",
-      "查庫存：庫存／ANA 庫存／醫生兔兔 庫存",
-      "賺多少：鎌倉 成本&賺多少",
-      "總結：總結／鎌倉 總結（賣多少、賺多少、在路上、付錢了沒）",
-      "已付款未到貨：已付款未到貨／鎌倉 已付款未到貨",
-      "還欠多少：還欠多少／ANA 還欠多少（也可以：欠誰錢、還沒付）",
-      "待出貨：待出貨／誰還沒寄／客訂",
-      "未確認：未確認有哪些；在路上：在路上／還沒到",
-      "代購要退：要退多少；剩多少：ANA 剩多少（＝庫存）",
-    ].join("\n"),
-    quick: [{ label: "庫存", text: "庫存" }],
-  };
-}
 
 async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appUrl: string): Promise<BotMessage[] | null> {
   const [kind, a, b] = data.split("|");
@@ -335,6 +303,11 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     const c = await t.category.findUnique({ where: { id: a }, select: { name: true } });
     if (!f || !c || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
     return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: `${c.name}\n${f.text}`, newAgents: ev.newAgents }, appUrl);
+  }
+  if (kind === "help") {
+    const k = a as HelpKey;
+    if (!(k in HELP)) return [helpMenu("")];
+    return helpTopic(k, await helpCtx(t, ev, owner), await getLedgerRules(t));
   }
   if (kind === "afix") {
     const f = await getJson<{ text: string | null; postback: string | null; eventId: string; typed: string; options: string[]; allowNew: boolean; newAgents: string[]; at: number }>(t, `linebot:agentfix:${ev.lineUserId}`);
@@ -1624,4 +1597,91 @@ async function notArrivedItems(t: Tx, owner: string, c: Cat, agent: string, appU
     ),
     quick: [{ label: "已付款未到貨", text: "已付款未到貨" }, { label: `${cut(c.name, 8)} 庫存`, text: `${c.name} 庫存` }],
   };
+}
+
+// ── 說明：先選要做什麼，再給「可以直接複製改」的範本（範本單獨一則，長按就能複製） ──
+type HelpKey = "buy" | "pay" | "cut" | "refund" | "arrive" | "sell" | "ask" | "mark";
+const HELP: Record<HelpKey, { title: string; desc: string }> = {
+  buy: { title: "記新的採購", desc: "跟代購買了東西" },
+  pay: { title: "付錢給代購", desc: "轉帳、尾款走賣貨便" },
+  cut: { title: "沒買到・對完代購", desc: "砍單、其餘已匯款" },
+  refund: { title: "代購退錢", desc: "多付的錢退回來" },
+  arrive: { title: "到貨・付清", desc: "整個系列全部收到、付清" },
+  sell: { title: "賣出・上架", desc: "KOCA、賣貨便" },
+  mark: { title: "符號", desc: "❌ ⭕ ✅ 代表什麼" },
+  ask: { title: "查詢", desc: "庫存、總結、還欠…" },
+};
+
+function helpMenu(name: string): BotMessage {
+  const body: Record<string, unknown>[] = (Object.keys(HELP) as HelpKey[]).map((k, i) => ({
+    type: "box",
+    layout: "horizontal",
+    spacing: "md",
+    ...zebra(i),
+    action: { type: "postback", label: HELP[k].title, data: `help|${k}`, displayText: `說明：${HELP[k].title}` },
+    contents: [tx_(HELP[k].title, { flex: 5, weight: "bold", color: ROSE, wrap: false }), tx_(HELP[k].desc, { flex: 5, size: "xs", color: MUTE, align: "end", wrap: false })],
+  }));
+  body.push(tx_("點一項，會給你可以直接複製來改的範本", { size: "xxs", color: MUTE, margin: "lg" }));
+  return { text: "怎麼用：記新的採購／付錢給代購／沒買到／代購退錢／到貨付清／賣出上架／符號／查詢（點選單看範本）", flex: bubble(name ? `怎麼用（${name}）` : "怎麼用", "要做什麼？", body) };
+}
+
+/** 範本裡用你最近的系列、代購名稱 */
+async function helpCtx(t: Tx, ev: BotEvent, owner: string) {
+  const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
+  const cat = last?.catId ? await t.category.findUnique({ where: { id: last.catId }, select: { name: true } }) : null;
+  const b = await t.purchaseBatch.findFirst({ where: { orderedById: owner, status: { not: "CANCELLED" } }, orderBy: { createdAt: "desc" }, select: { supplier: true, supplierRef: { select: { name: true } }, category: { select: { name: true } } } });
+  return { series: cat?.name ?? b?.category?.name ?? "系列名稱", agent: last?.agent ?? b?.supplierRef?.name ?? b?.supplier ?? "代購名稱" };
+}
+
+function helpTopic(k: HelpKey, c: { series: string; agent: string }, r: LedgerRules): BotMessage[] {
+  const S = c.series;
+  const A = c.agent;
+  const copy = (x: string): BotMessage => ({ text: x });
+  const intro = (lines: string[], quick?: QuickItem[]): BotMessage => ({ text: [`【${HELP[k].title}】`, ...lines, "", "下面是範本（一則一個）：長按 → 複製 → 改數字和名字再傳"].join("\n"), quick });
+  switch (k) {
+    case "buy":
+      return [
+        intro(["第一行：系列", "第二行：代購（沒建過的會自動新增）", "第三行：角色*幾隻，用 + 連起來（全部 1 隻可以寫「各1」）", "最後一行：總共多少（或「已轉多少」）"]),
+        copy(`${S}\n${A}\n角色*1+角色*2\n總共0`),
+      ];
+    case "pay":
+      return [
+        intro(["代購寫最前面，後面寫付了多少", "「留20賣貨便」＝還剩 20 元之後走賣貨便", "要指定系列就寫在代購前面", "剛記完一筆的話，可以只打「已轉多少」"]),
+        copy(`${A} ${r.paid[0]}0 留20賣貨便`),
+        copy(`${S} ${A} ${r.paid[0]}0`),
+      ];
+    case "cut":
+      return [
+        intro(["只是某隻沒買到：代購＋角色＋沒買到", "跟代購對完帳：第一行系列，第二行寫砍哪些、其餘已匯款", "對完以後，沒砍的都算買到（一定到）"]),
+        copy(`${A} 角色${r.cut[0]}`),
+        copy(`${S}\n${A} 角色+角色全砍，其餘已匯款，留20賣貨便`),
+      ];
+    case "refund":
+      return [intro(["代購寫最前面，後面寫退了多少"]), copy(`${A} ${r.refund[0]}0`)];
+    case "arrive":
+      return [intro(["整個系列一起處理：還沒收到的全部收進庫存、每個代購還要轉的都付清", "可以只寫其中一個（只寫到貨、或只寫付清）"]), copy(`${S} 已全部到貨 付款完成`)];
+    case "sell":
+      return [
+        intro(["「賣」＋系列和角色＋幾隻＋價錢＋平台", "沒寫價錢就用 APP 設的售價", "也可以：koca上架、賣貨便上架、下架", "賣完會給你這系列的庫存，避免超賣"]),
+        copy(`賣 ${S}角色 *1 $0 koca`),
+        copy(`${S}\n角色*1 賣貨便上架`),
+      ];
+    case "mark":
+      return [{ text: [`【${HELP.mark.title}】`, `${r.koca[0]}＝KOCA 上架`, `${r.myship[0]}＝賣貨便上架`, `${r.sold[0]}＝已賣掉`, "*2＝買兩隻；角色後面寫 3 位數以上＝這家的單價（小甲蟲458）", "", "符號和說法可以在 APP「設定 → 記帳寫法」改"].join("\n") }];
+    case "ask":
+      return [
+        {
+          text: [`【${HELP.ask.title}】點下面的按鈕，或照著打（前面可以加系列或代購）`, "", `庫存　　　${S} 庫存`, `總結　　　${S} 總結`, `賺多少　　${S} 賺多少`, `還欠多少　${A} 還欠多少`, "已付未到　已付款未到貨", "待出貨　　待出貨", "未確認　　未確認", "在路上　　在路上", "代購要退　要退多少"].join("\n"),
+          quick: [
+            { label: `${cut(S, 8)} 庫存`, text: `${S} 庫存` },
+            { label: `${cut(S, 8)} 總結`, text: `${S} 總結` },
+            { label: "還欠多少", text: "還欠多少" },
+            { label: "已付款未到貨", text: "已付款未到貨" },
+            { label: "待出貨", text: "待出貨" },
+            { label: "未確認", text: "未確認" },
+            { label: "在路上", text: "在路上" },
+          ],
+        },
+      ];
+  }
 }

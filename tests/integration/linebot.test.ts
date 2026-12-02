@@ -523,3 +523,21 @@ describe("LINE 記帳機器人：已付款的說法", () => {
     expect(v.rows[0].paid).toBe(3433);
   });
 });
+
+describe("LINE 記帳機器人：說明", () => {
+  it("說明是選單；點了給可以複製的範本（用最近的系列、代購）", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      await createProduct(t, actor, { name: "醫生師傅", categoryIds: [c] });
+    });
+    first(await send("U1", "診所\n小芷\n醫生師傅*1\n總共500"));
+    const m = first(await send("U1", "說明"));
+    expect(JSON.stringify(m.flex)).toContain("help|pay");
+    const p = await tap("U1", "help|pay");
+    expect(p![1].text).toBe("小芷 已轉0 留20賣貨便");
+    expect(p![2].text).toBe("診所 小芷 已轉0");
+    const b = await send("U1", "說明 記新的採購");
+    expect(b![1].text).toBe("診所\n小芷\n角色*1+角色*2\n總共0");
+  });
+});
