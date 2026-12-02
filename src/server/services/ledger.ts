@@ -161,6 +161,8 @@ export type ResolvedLine = {
   ship: number;
   extra2: number;
   need2: boolean;
+  reserve: number; // 留多少走賣貨便
+  paidAuto: boolean; // 沒寫已轉、只寫「留20賣貨便」：已轉＝應付－留的
   total: number; // 應付
   totalGiven: number | null;
   warnings: string[];
@@ -364,7 +366,10 @@ export async function previewLedger(t: Tx, input: { categoryId: string; text: st
     const agentHit = findProduct(ps, agentName);
     const noAgent = agentHit.status === "exact" && normalizeKey(agentHit.product!.name) === normalizeKey(agentName);
     if (noAgent) m.warnings.unshift(`「${agentName}」是角色：最前面要先寫跟誰買（代購名稱），例：QQ ${l.raw}`);
-    return { noAgent, raw: l.raw, agent: l.agent, paid: l.paid.reduce((a, x) => a + x, 0), ship: l.ship, extra2: l.extra2 ?? 0, need2: l.need2, ...m, warnings: [...m.warnings, ...(l.skipped.length ? [`看不懂：${l.skipped.join(" ")}`] : [])] };
+    const given = l.paid.reduce((a, x) => a + x, 0);
+    // 「留20賣貨便」：全部匯款扣掉 20，剩下的走賣貨便結帳（有寫已轉就照寫的）
+    const paidAuto = l.reserve > 0 && !l.paid.length;
+    return { noAgent, raw: l.raw, agent: l.agent, paid: paidAuto ? Math.max(0, m.total - l.reserve) : given, reserve: l.reserve, paidAuto, ship: l.ship, extra2: l.extra2 ?? 0, need2: l.need2, ...m, warnings: [...m.warnings, ...(l.skipped.length ? [`看不懂：${l.skipped.join(" ")}`] : [])] };
   });
   // 記住的簡稱換成全名（「星願」→「星願日本代購」）
   for (const l of lines) if (!l.noAgent) l.agent = (await agentExact(t, l.agent)) ?? l.agent;
@@ -372,7 +377,7 @@ export async function previewLedger(t: Tx, input: { categoryId: string; text: st
 }
 
 export type CommitItem = { productId: string | null; newName?: string | null; qty: number; price: number | null; mark: Mark };
-export type CommitLine = { agent: string; items: CommitItem[]; paid: number; ship: number; extra2: number; need2: boolean; raw: string; jpShip?: number };
+export type CommitLine = { agent: string; items: CommitItem[]; paid: number; ship: number; extra2: number; need2: boolean; raw: string; jpShip?: number; reserve?: number };
 
 /**
  * 記下來：每一行建一個採購團（這個人的、這個系列）；沒有的商品照名字新建
@@ -412,7 +417,7 @@ export async function commitLedger(t: Tx, actor: Actor, input: { categoryId: str
       categoryId: cat.id,
       orderedById: input.owner,
       ownership: "PERSONAL",
-      notes: [`${LEDGER_TAG}：${l.raw}`, l.need2 ? "需二補" : null].filter(Boolean).join("\n"),
+      notes: [`${LEDGER_TAG}：${l.raw}`, l.need2 ? "需二補" : null, (l.reserve ?? 0) > 0 ? `留 ${l.reserve} 走賣貨便` : null].filter(Boolean).join("\n"),
       items: items.map((i) => ({ productId: i.productId, qty: i.qty, unitCost: i.unitCost, currency: "TWD" })),
     });
     batchIds.push(b.id);
@@ -558,6 +563,8 @@ export async function ledgerView(t: Tx, input: { categoryId: string; owner: stri
       extra2: b.costs.filter((c) => c.note === "二補").reduce((a, c) => a + c.amount, 0),
       total: s.totalTwd,
       paid: s.paidTwd,
+      // 「留 20 走賣貨便」：剩下的走賣貨便結帳，不算欠代購
+      keep: Math.min([...(b.notes ?? "").matchAll(/留 (\d+) 走賣貨便/g)].reduce((a, m) => a + Number(m[1]), 0), Math.max(0, s.totalTwd - s.paidTwd)),
       items: b.items
         .filter((i) => i.qty - i.cancelledQty > 0)
         .map((i) => ({ id: i.id, productId: i.product.id, name: i.product.name, qty: i.qty - i.cancelledQty, price: i.actualUnitCost ?? i.estUnitCost, ...markOf(i.id) })),
@@ -617,8 +624,9 @@ export async function ledgerView(t: Tx, input: { categoryId: string; owner: stri
   const totals = {
     total: rows.reduce((a, r) => a + r.total, 0),
     paid: rows.reduce((a, r) => a + r.paid, 0),
-    due: rows.reduce((a, r) => a + Math.max(0, r.total - r.paid), 0),
-    dueAgents: rows.filter((r) => r.total - r.paid > 0).map((r) => r.agent),
+    due: rows.reduce((a, r) => a + Math.max(0, r.total - r.paid - r.keep), 0),
+    dueAgents: rows.filter((r) => r.total - r.paid - r.keep > 0).map((r) => r.agent),
+    keep: rows.reduce((a, r) => a + r.keep, 0),
     overAgents: rows.filter((r) => r.paid - r.total > 0).map((r) => r.agent),
     ship: rows.reduce((a, r) => a + r.ship, 0),
     shipCount: rows.filter((r) => r.ship > 0).length,

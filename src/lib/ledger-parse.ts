@@ -13,6 +13,7 @@ export type LedgerLine = {
   extra2: number | null; // 二補金額
   need2: boolean; // 只寫「需二補」沒寫金額
   total: number | null; // 代購報的總額
+  reserve: number; // 「留20賣貨便」：全部匯款扣掉這些，剩下的走賣貨便結帳
   skipped: string[]; // 看不懂的字
 };
 
@@ -45,7 +46,7 @@ const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** 好幾個說法 → 一個比對式（長的先比，「已退款」先於「退」） */
 export const alt = (xs: string[]) => [...new Set(xs.filter(Boolean))].sort((a, b) => b.length - a.length).map(esc).join("|") || "(?!)";
 
-type Compiled = { KOCA: RegExp; SOLD: RegExp; MYSHIP: RegExp; SYM: string; PAID: RegExp; SHIP1: RegExp; SHIP2: RegExp; SKIP: RegExp; AMT: RegExp };
+type Compiled = { KOCA: RegExp; SOLD: RegExp; MYSHIP: RegExp; SYM: string; PAID: RegExp; SHIP1: RegExp; SHIP2: RegExp; SKIP: RegExp; AMT: RegExp; KEEP: RegExp };
 const cache = new Map<string, Compiled>();
 function compile(r: LedgerRules): Compiled {
   const key = JSON.stringify(r);
@@ -63,7 +64,8 @@ function compile(r: LedgerRules): Compiled {
     SHIP1: new RegExp(`^([\\d,]+)元?(?:${ship})$`),
     SHIP2: new RegExp(`^(?:${ship})([\\d,]+)元?$`),
     SKIP: new RegExp(`轉帳|上架商品|${paid}`),
-    AMT: new RegExp(`^((?:${paid})[\\d,]+元?|[\\d,]+元?(?:${ship})|(?:${ship})[\\d,]+元?|(需)?二補([\\d,]+元?)?|(總額|總共|共)[\\d,]+元?)$`),
+    KEEP: new RegExp(`^(?:留|剩下?|尾款)([\\d,]+)元?(?:走|用)?(?:${ship})?$`),
+    AMT: new RegExp(`^((?:留|剩下?|尾款)[\\d,]+元?(?:走|用)?(?:${ship})?|(?:${paid})[\\d,]+元?|[\\d,]+元?(?:${ship})|(?:${ship})[\\d,]+元?|(需)?二補([\\d,]+元?)?|(總額|總共|共)[\\d,]+元?)$`),
   };
   cache.set(key, c);
   return c;
@@ -73,7 +75,7 @@ function compile(r: LedgerRules): Compiled {
 export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): LedgerLine | null {
   const raw = raw0.trim();
   if (!raw) return null;
-  const { KOCA, SOLD, MYSHIP, SYM, PAID, SHIP1, SHIP2, SKIP } = compile(rules);
+  const { KOCA, SOLD, MYSHIP, SYM, PAID, SHIP1, SHIP2, SKIP, KEEP } = compile(rules);
   // 「❌ 護士獅薩」「護士獅薩 ❌」：符號和角色中間有空白的，黏到旁邊的角色上
   const text = half(raw)
     .replace(new RegExp(`(^|\\s)((?:${SYM})+)\\s+(?!\\s|${SYM})`, "g"), "$1$2")
@@ -85,12 +87,16 @@ export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): Led
     .split(/[\s、,+＋]+/)
     .filter(Boolean);
   if (!tokens.length) return null;
-  const line: LedgerLine = { raw, agent: "", items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, skipped: [] };
+  const line: LedgerLine = { raw, agent: "", items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, reserve: 0, skipped: [] };
   let first = true;
   for (const tk of tokens) {
     let m: RegExpExecArray | null;
     if ((m = PAID.exec(tk))) {
       line.paid.push(num(m[1]));
+      continue;
+    }
+    if ((m = KEEP.exec(tk))) {
+      line.reserve += num(m[1]);
       continue;
     }
     if ((m = SHIP1.exec(tk)) || (m = SHIP2.exec(tk))) {
@@ -178,10 +184,11 @@ export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?:
       if (extra.extra2 != null) prev.extra2 = (prev.extra2 ?? 0) + extra.extra2;
       prev.need2 ||= extra.need2;
       if (extra.total != null) prev.total = extra.total;
+      prev.reserve += extra.reserve;
       continue;
     }
     const l = parseLine(r, rules);
-    if (!l || (!l.items.length && !l.paid.length && l.total == null && !l.ship && l.extra2 == null)) {
+    if (!l || (!l.items.length && !l.paid.length && l.total == null && !l.ship && l.extra2 == null && !l.reserve)) {
       ignored.push(r);
       continue;
     }
@@ -247,6 +254,7 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
     if (x.extra2 != null) l.extra2 = (l.extra2 ?? 0) + x.extra2;
     l.need2 ||= x.need2;
     if (x.total != null) l.total = x.total;
+    l.reserve += x.reserve;
   };
   const start = (): LedgerLine | null => {
     if (!headers.length) return null;
@@ -255,7 +263,7 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
         if (headers.length >= 2 && seriesName && sameSeries(headers[0], seriesName) && !sameSeries(headers[1], seriesName)) ai = 1;
         if (!lines.length) heads = headers.slice(0, 2);
         const head = parseLine(headers[ai], rules);
-        cur = { raw: headers[ai], agent: head?.agent ?? headers[ai], items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, skipped: [] };
+        cur = { raw: headers[ai], agent: head?.agent ?? headers[ai], items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, reserve: 0, skipped: [] };
         if (head) addAmounts(cur, head);
         for (const x of pre) addAmounts(cur, parseLine(`_ ${x}`, rules)!);
         if (pre.length) cur.raw += `\n${pre.join("\n")}`;

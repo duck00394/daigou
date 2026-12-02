@@ -995,3 +995,45 @@ describe("LINE 記帳機器人：自己打的明細（已付＋留賣貨便）",
     expect(v.rows[0].paid).toBe(1585);
   });
 });
+
+describe("LINE 記帳機器人：留20賣貨便＝全部匯款扣 20、剩下走賣貨便", () => {
+  beforeEach(async () => {
+    await bindAs("U1", jing);
+  });
+  it("一行：只寫留20賣貨便 → 已轉＝應付－20，卡片寫走賣貨便、不寫還要轉", async () => {
+    const r = first(await send("U1", "診所系列\n讀品 醫生兔兔540 小甲蟲420 留20賣貨便"));
+    expect(r.text).toContain("已轉 940");
+    expect(r.text).toContain("留 20 走賣貨便結帳");
+    expect(JSON.stringify(r.flex)).toContain("走賣貨便結帳");
+    expect(JSON.stringify(r.flex)).not.toContain("還要轉");
+    const v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v.rows[0].total).toBe(960);
+    expect(v.rows[0].paid).toBe(940);
+    expect(v.rows[0].keep).toBe(20);
+    expect(v.totals.due).toBe(0);
+    // 還欠多少：走賣貨便的 20 不算欠
+    const q = first(await send("U1", "還欠多少"));
+    expect(q.text).toContain("代購的錢都付清了");
+    expect(q.text).toContain("走賣貨便結帳");
+    // 另一筆真的欠的：卡片只算欠的，賣貨便另外列
+    await send("U1", "診所系列\n飯鍋 醫生師傅540 已轉500");
+    const q2 = first(await send("U1", "還欠多少"));
+    expect(q2.text).toContain("合計 40");
+    expect(q2.text).toContain("走賣貨便結帳（不算欠）20");
+  });
+  it("自己打的明細：沒寫已付、只寫留20賣貨便", async () => {
+    const clinic = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const nm of ["醫生兔兔", "護士栗子", "小甲蟲"]) await createProduct(t, actor, { name: nm, categoryIds: [c] });
+      await t.supplier.create({ data: { name: "星願" } });
+      return c;
+    });
+    const a = first(await send("U1", "診所\n星願\n醫生兔兔受注$570\n護士栗子$570\n小甲蟲$465\n其他沒買到\n留20賣貨便"));
+    expect(a.text).toContain("收款通知：診所｜星願");
+    const r = (await tap("U1", "notice|yes"))!;
+    expect(JSON.stringify(r)).toContain("走賣貨便結帳");
+    const v = await tx((t) => ledgerView(t, { categoryId: clinic, owner: jing }));
+    expect(v.rows[0].total).toBe(1605);
+    expect(v.rows[0].paid).toBe(1585);
+  });
+});

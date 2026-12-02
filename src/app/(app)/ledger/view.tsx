@@ -9,8 +9,8 @@ type Data = Awaited<ReturnType<typeof ledgerView>>;
 type Prod = { id: string; name: string; estCostTwd: number | null; salePriceTwd: number | null };
 const nt = (n: number) => n.toLocaleString("en-US");
 
-function MoneyLine({ total, paid, need2, onRefund }: { total: number; paid: number; need2?: boolean; onRefund?: () => void }) {
-  const d = total - paid;
+function MoneyLine({ total, paid, need2, keep = 0, onRefund }: { total: number; paid: number; need2?: boolean; keep?: number; onRefund?: () => void }) {
+  const d = total - paid - keep;
   return (
     <div className="mt-1.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 border-t border-dashed border-line pt-1.5 text-[13px] text-ink-2">
       <span>應付 <b className="num font-semibold text-ink">{nt(total)}</b></span>
@@ -22,9 +22,10 @@ function MoneyLine({ total, paid, need2, onRefund }: { total: number; paid: numb
           {onRefund ? "代購要退" : "多轉"} {nt(-d)}
           {onRefund && <button type="button" onClick={onRefund} className="min-h-8 rounded-lg border border-line px-2 text-[12.5px] text-ai">記退款</button>}
         </span>
-      ) : (
+      ) : keep > 0 ? null : (
         <span className="text-good">付清</span>
       )}
+      {keep > 0 && <span className="text-mute">走賣貨便 {nt(keep)}</span>}
     </div>
   );
 }
@@ -68,6 +69,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
       ship: l.ship,
       extra2: l.extra2,
       need2: l.need2,
+      reserve: l.reserve,
       items: l.items.map((it, ii) => {
         const p = pick[`${li}-${ii}`];
         const pid = p && p !== "new" ? p : p === "new" ? null : it.productId;
@@ -140,7 +142,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
                   {l.ship > 0 && <span className="text-ai">賣貨便 {l.ship}</span>}
                   {l.extra2 > 0 && <span className="text-warn">二補 {l.extra2}</span>}
                 </div>
-                <MoneyLine total={l.total} paid={l.paid} need2={l.need2} />
+                <MoneyLine total={l.total} paid={l.paid} need2={l.need2} keep={Math.min(l.reserve, Math.max(0, l.total - l.paid))} />
                 {l.warnings.map((w, i) => <p key={i} className="mt-1 text-[12.5px] text-warn">{w}</p>)}
               </div>
             ))}
@@ -195,6 +197,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
             <div className="flex justify-between"><span>這系列應付</span><b className="num">NT${nt(data.totals.total)}</b></div>
             <div className="flex justify-between"><span>已轉給代購</span><b className="num">NT${nt(data.totals.paid)}</b></div>
             {data.totals.due > 0 && <div className="flex justify-between text-bad"><span>還要轉：{data.totals.dueAgents.join("、")}</span><b className="num">NT${nt(data.totals.due)}</b></div>}
+            {data.totals.keep > 0 && <div className="flex justify-between text-mute"><span>走賣貨便結帳（不算欠）</span><b className="num">NT${nt(data.totals.keep)}</b></div>}
             {data.totals.overAgents.length > 0 && <div className="text-warn">多轉：{data.totals.overAgents.join("、")}</div>}
             {data.totals.shipCount > 0 && <div className="text-mute">賣貨便運費 {data.totals.shipCount} 筆、NT${nt(data.totals.ship)}</div>}
           </div>
@@ -290,7 +293,7 @@ function AgentRow({ r, owner, categoryId, products }: { r: Data["rows"][number];
           <button type="button" className="mt-1 w-full py-2 text-[14px] text-ink-2" onClick={() => { setEdit(false); setSel(new Set()); }}>不改了</button>
         </div>
       )}
-      <MoneyLine total={r.total} paid={r.paid} need2={r.need2} onRefund={() => { setRefund(String(r.paid - r.total)); setRefundOpen(true); }} />
+      <MoneyLine total={r.total} paid={r.paid} need2={r.need2} keep={r.keep} onRefund={() => { setRefund(String(r.paid - r.total)); setRefundOpen(true); }} />
       <Modal open={refundOpen} onClose={() => setRefundOpen(false)} title={`${r.agent} 退錢給你`} footer={<Button variant="primary" loading={pending} onClick={() => run(() => ledgerRefundAction({ batchId: r.id, amount: Number(refund) }), { success: "退款記好了", onOk: () => setRefundOpen(false) })}>好</Button>}>
         <label className="flex items-center gap-2 text-[14px]">
           <span className="shrink-0">退了多少</span>
