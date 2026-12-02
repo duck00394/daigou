@@ -291,47 +291,65 @@ export async function matchProductNames(t: Tx, categoryId: string, names: string
 /** 收款通知跟帳上對：這個代購在這系列已經記過的（預定時記的）不重複記；沒買到、帳上有的要砍 */
 export async function noticeReconcile(t: Tx, input: { owner: string | null; agent: string; categoryId: string; bought: { key: string; qty: number }[]; missed: { key: string; qty: number }[] }) {
   const ps = await seriesProducts(t, input.categoryId);
-  const prod = (k: string) => {
-    const h = findProduct(ps, k);
-    return h.status === "exact" && h.product ? h.product : null;
-  };
   const ak = normalizeKey(input.agent);
   const bs = await t.purchaseBatch.findMany({
     where: { status: { not: "CANCELLED" }, ...(input.owner ? { orderedById: input.owner } : {}), OR: [{ categoryId: input.categoryId }, { items: { some: { categoryId: input.categoryId } } }] },
     orderBy: { createdAt: "asc" },
-    select: { categoryId: true, supplier: true, supplierRef: { select: { name: true } }, items: { select: { id: true, productId: true, qty: true, cancelledQty: true, categoryId: true } } },
+    select: { id: true, categoryId: true, supplier: true, supplierRef: { select: { name: true } }, items: { select: { id: true, productId: true, qty: true, cancelledQty: true, categoryId: true, product: { select: { name: true } } } } },
   });
-  // 帳上還沒砍的：商品 → 還剩幾個
-  const pool = new Map<string, { batchItemId: string; left: number }[]>();
-  for (const b of bs.filter((x) => normalizeKey(x.supplierRef?.name ?? x.supplier ?? "") === ak))
+  // 帳上還沒砍的（這個代購、這個系列）
+  type E = { batchItemId: string; productId: string; name: string; left: number };
+  const pool: E[] = [];
+  const mine = bs.filter((x) => normalizeKey(x.supplierRef?.name ?? x.supplier ?? "") === ak);
+  for (const b of mine)
     for (const i of b.items) {
-      if ((i.categoryId ?? b.categoryId) !== input.categoryId || i.qty - i.cancelledQty <= 0) continue;
-      pool.set(i.productId, [...(pool.get(i.productId) ?? []), { batchItemId: i.id, left: i.qty - i.cancelledQty }]);
+      if ((b.categoryId !== input.categoryId && i.categoryId !== input.categoryId) || i.qty - i.cancelledQty <= 0) continue;
+      pool.push({ batchItemId: i.id, productId: i.productId, name: i.product.name, left: i.qty - i.cancelledQty });
     }
-  const take = (pid: string, n: number) => {
+  // 帳上的商品也拿來比（帳上可能是另一個同名、或不在這系列的商品）
+  const poolPs: SeriesProduct[] = [...new Map(pool.map((e) => [e.productId, e])).values()].map((e) => {
+    const n = normalizeKey(e.name);
+    const sp = ps.find((p) => p.id === e.productId);
+    return sp ?? { id: e.productId, name: e.name, estCostTwd: null, salePriceTwd: null, keys: [n], bag: ps[0]?.pre && n.startsWith(ps[0].pre) ? n.slice(ps[0].pre.length) : n, pre: ps[0]?.pre ?? "" };
+  });
+  const match = (k: string) => {
+    const h = findProduct(ps, k);
+    const p = h.status === "exact" ? h.product : null;
+    const inPool = poolPs.length ? findProduct(poolPs, k) : null;
+    const pp = inPool?.status === "exact" ? inPool.product : null;
+    // 同名就當同一個
+    const ids = new Set<string>([...(p ? [p.id] : []), ...(pp ? [pp.id] : []), ...(p ? poolPs.filter((x) => normalizeKey(x.name) === normalizeKey(p.name)).map((x) => x.id) : [])]);
+    return { p: p ?? pp, ids };
+  };
+  const take = (ids: Set<string>, n: number) => {
     let got = 0;
-    for (const e of pool.get(pid) ?? []) {
+    for (const e of pool) {
+      if (!ids.has(e.productId) || got >= n) continue;
       const q = Math.min(e.left, n - got);
       e.left -= q;
       got += q;
-      if (got >= n) break;
     }
     return got;
   };
   const bought = input.bought.map((b) => {
-    const p = prod(b.key);
-    const already = p ? take(p.id, b.qty) : 0;
-    return { key: b.key, name: p?.name ?? null, already, add: b.qty - already };
+    const m = match(b.key);
+    const already = take(m.ids, b.qty);
+    return { key: b.key, name: m.p?.name ?? null, already, add: b.qty - already };
   });
   const cuts: { name: string; qty: number }[] = [];
   const missedFree: string[] = [];
-  for (const m of input.missed) {
-    const p = prod(m.key);
-    const q = p ? take(p.id, m.qty) : 0;
-    if (p && q > 0) cuts.push({ name: p.name, qty: q });
-    else missedFree.push(m.key);
+  for (const mi of input.missed) {
+    const m = match(mi.key);
+    const before = pool.filter((e) => m.ids.has(e.productId)).map((e) => ({ name: e.name, left: e.left }));
+    const q = take(m.ids, mi.qty);
+    if (q > 0) cuts.push({ name: before.find((x) => x.left > 0)?.name ?? m.p!.name, qty: q });
+    else missedFree.push(mi.key);
   }
-  return { bought, cuts, missedFree, hasOld: pool.size > 0 };
+  // 帳上還有、但這次通知沒對到的錢（可能是同一批但名稱對不起來）
+  const { batchPaySummary } = await import("./batch-ops");
+  const pay = await batchPaySummary(t, mine.map((b) => b.id));
+  const oldDue = mine.reduce((a, b) => a + (pay.get(b.id)?.dueTwd ?? 0), 0);
+  return { bought, cuts, missedFree, oldDue };
 }
 
 export async function previewLedger(t: Tx, input: { categoryId: string; text: string; seriesFirst?: boolean }) {

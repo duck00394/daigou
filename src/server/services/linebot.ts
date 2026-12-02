@@ -2053,6 +2053,8 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
     for (const m of missedItems.filter((x) => rc.missedFree.includes(x.key))) body.push(tx_(m.label, { size: "xs", color: MUTE }));
   }
   body.push(sep("lg"));
+  // 帳上已經有這個代購、這系列還沒付清的錢，但一個都沒對到：很可能是同一批，提醒不要重複記
+  if (!anyOld && rc.oldDue > 0 && adds.length) body.push({ type: "box", layout: "vertical", backgroundColor: "#FBEAEA", cornerRadius: "8px", paddingAll: "8px", margin: "md", contents: [tx_(`注意：${agent} 在「${cat.name}」已經有一筆還沒付清的帳 NT$${nt(rc.oldDue)}。如果是同一批，請按「取消」，不要再記一次。`, { size: "xs", color: BAD, wrap: true })] });
   if (anyOld) body.push(pair("通知上的商品", `NT$ ${nt(goodsAll + shipAll)}`, { size: "sm" }, { size: "sm" }));
   body.push(pair(anyOld ? "這次新記的應付" : "記下來的應付", `NT$ ${nt(goods + jpShip)}`, { weight: "bold" }, { weight: "bold" }));
   if (paid) body.push(pair("已轉", `NT$ ${nt(paid)}`));

@@ -857,3 +857,30 @@ describe("LINE 記帳機器人：收款通知跟預定的帳對", () => {
     expect(v2.rows[0].total).toBe(605 * 7);
   });
 });
+
+describe("LINE 記帳機器人：之前的帳用的是同名的另一個商品", () => {
+  it("同名也算記過；完全對不到時提醒可能重複", async () => {
+    await bindAs("U1", jing);
+    const { commitLedger } = await import("@/server/services/ledger");
+    const kim = await tx(async (t) => {
+      const k = (await saveCategory(t, actor, null, { name: "藝妓&和服 本舖限定" })).id;
+      for (const ch of ["吉伊", "小八"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 吊娃`, categoryIds: [k] });
+      // 之前在 APP 記的：同名、但沒有放進這個系列的商品
+      const dup = await createProduct(t, actor, { name: "藝妓&和服吉伊 吊娃", categoryIds: [] });
+      await t.supplier.create({ data: { name: "星願日本代購" } });
+      await (await import("@/server/services/ledger")).saveAgentAlias(t, actor, "星願", "星願日本代購");
+      await commitLedger(t, actor, { categoryId: k, owner: jing, idemKey: "old-record-1", lines: [{ agent: "星願日本代購", raw: "", paid: 0, ship: 0, extra2: 0, need2: false, items: [{ productId: dup.id, newName: null, qty: 1, price: 605, mark: null }] }] });
+      return k;
+    });
+    const notice = "「1113吉伊卡哇本舖新品」\n✅ 購得的商品\n・和服吊飾娃-吉伊 x1　$605\n・和服吊飾娃-小八 x1　$605\n星願無法協助追回";
+    const a = first(await send("U1", notice));
+    expect(JSON.stringify(a.flex)).toContain("預定時記過了，不重複記");
+    expect(a.text).toContain("新記：和服吊飾娃-小八×1");
+    first(await tap("U1", "notice|no"));
+    // 帳上的商品完全對不起來：提醒
+    await tx((t) => t.product.updateMany({ where: { categories: { none: {} } }, data: { name: "完全不同的名字" } }));
+    const b = first(await send("U1", notice));
+    expect(JSON.stringify(b.flex)).toContain("已經有一筆還沒付清的帳");
+    void kim;
+  });
+});
