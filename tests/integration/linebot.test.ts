@@ -850,11 +850,13 @@ describe("LINE 記帳機器人：收款通知跟預定的帳對", () => {
     expect(r[0].text).toContain("砍單");
     const v = await tx((t) => ledgerView(t, { categoryId: kim, owner: jing }));
     expect(v.rows.length).toBe(1);
-    expect(v.rows[0].total).toBe(2420);
+    // 預定時沒記運費：照通知加上 50，跟通知的應付 2,470 一樣
+    expect(r.map((m) => m.text).join("\n")).toContain("日本境內運費");
+    expect(v.rows[0].total).toBe(2470);
     // 復原砍單
     first(await tap("U1", /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(r[0].flex))![1]));
     const v2 = await tx((t) => ledgerView(t, { categoryId: kim, owner: jing }));
-    expect(v2.rows[0].total).toBe(605 * 7);
+    expect(v2.rows[0].total).toBe(605 * 7 + 50);
   });
 });
 
@@ -882,5 +884,34 @@ describe("LINE 記帳機器人：之前的帳用的是同名的另一個商品",
     const b = first(await send("U1", notice));
     expect(JSON.stringify(b.flex)).toContain("已經有一筆還沒付清的帳");
     void kim;
+  });
+});
+
+describe("LINE 記帳機器人：日本境內運費", () => {
+  it("星願 和服 境內運50：換掉原本的 38；復原；貼通知時運費不一樣也會改", async () => {
+    await bindAs("U1", jing);
+    const kim = await tx(async (t) => {
+      const k = (await saveCategory(t, actor, null, { name: "藝妓&和服 本舖限定" })).id;
+      for (const ch of ["吉伊", "小八"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 吊娃`, categoryIds: [k] });
+      await t.supplier.create({ data: { name: "星願日本代購" } });
+      await (await import("@/server/services/ledger")).saveAgentAlias(t, actor, "星願", "星願日本代購");
+      return k;
+    });
+    first(await send("U1", "藝妓&和服 本舖限定\n星願日本代購 吉伊吊娃605*1 小八吊娃605*1"));
+    const bid = (await prisma.purchaseBatch.findFirstOrThrow({ where: { categoryId: kim } })).id;
+    await tx((t) => import("@/server/services/purchase").then((m) => m.addBatchCost(t, actor, { batchId: bid, kind: "JP_DOMESTIC_SHIPPING", currency: "TWD", amount: 38, method: "BY_QTY" })));
+    const total = async () => (await tx((t) => ledgerView(t, { categoryId: kim, owner: jing }))).rows[0].total;
+    expect(await total()).toBe(1248);
+    const a = first(await send("U1", "星願 和服 境內運50"));
+    expect(a.text).toContain("日本境內運費：星願日本代購 藝妓&和服 本舖限定 38 → 50");
+    expect(await total()).toBe(1260);
+    first(await tap("U1", /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(a.flex))![1]));
+    expect(await total()).toBe(1248);
+    // 收款通知：商品記過了，運費 38 → 50
+    const n = first(await send("U1", "「1113吉伊卡哇本舖新品」\n✅ 購得的商品\n・和服吊飾娃-吉伊 x1　$605\n・和服吊飾娃-小八 x1　$605\n🚚 日本境內運費平攤：$50\n星願無法協助追回"));
+    expect(JSON.stringify(n.flex)).toContain("帳上 38 → 改成");
+    const r = (await tap("U1", "notice|yes"))!;
+    expect(r.map((m) => m.text).join("\n")).toContain("38 → 50");
+    expect(await total()).toBe(1260);
   });
 });

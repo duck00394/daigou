@@ -5,7 +5,7 @@ import { BizError, type Tx } from "@/server/db";
 import { audit, type Actor } from "./common";
 import { normalizeKey, similarity } from "@/lib/normalize";
 import { parseLedger, DEFAULT_RULES, type LedgerLine, type LedgerRules, type Mark } from "@/lib/ledger-parse";
-import { createBatch, addBatchCost, deleteBatch } from "./purchase";
+import { createBatch, addBatchCost, deleteBatch, deleteBatchCost } from "./purchase";
 import { addSupplierPayment } from "./supplier-payments";
 import { createProduct } from "./catalog";
 import { createOrder, cancelItemQty, updateItem } from "./orders";
@@ -349,7 +349,9 @@ export async function noticeReconcile(t: Tx, input: { owner: string | null; agen
   const { batchPaySummary } = await import("./batch-ops");
   const pay = await batchPaySummary(t, mine.map((b) => b.id));
   const oldDue = mine.reduce((a, b) => a + (pay.get(b.id)?.dueTwd ?? 0), 0);
-  return { bought, cuts, missedFree, oldDue };
+  const inCat = mine.filter((b) => b.categoryId === input.categoryId).map((b) => b.id);
+  const oldJp = inCat.length ? (await t.batchCost.findMany({ where: { batchId: { in: inCat }, kind: "JP_DOMESTIC_SHIPPING" }, select: { amount: true } })).reduce((a, c) => a + c.amount, 0) : 0;
+  return { bought, cuts, missedFree, oldDue, oldJp };
 }
 
 export async function previewLedger(t: Tx, input: { categoryId: string; text: string; seriesFirst?: boolean }) {
@@ -744,6 +746,38 @@ async function agentMoney(t: Tx, batchIds: string[]) {
     paid += p.paidTwd;
   }
   return { total, paid, due: Math.max(0, total - paid), owed: Math.max(0, paid - total) };
+}
+
+type JpCost = { batchId: string; amount: number; currency: string; method: string; note: string | null };
+/** 日本境內運費改成 N（「星願 和服 境內運50」）：這個代購在這系列原本的境內運費換掉；沒有就加在最近那團 */
+export async function setJpShip(t: Tx, actor: Actor, input: { owner: string | null; agent: string; categoryId: string | null; amount: number }) {
+  const ak = normalizeKey(input.agent);
+  const bs = (
+    await t.purchaseBatch.findMany({
+      where: { status: { not: "CANCELLED" }, ...(input.owner ? { orderedById: input.owner } : {}), ...(input.categoryId ? { categoryId: input.categoryId } : {}) },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, categoryId: true, supplier: true, supplierRef: { select: { name: true } }, costs: { select: { id: true, kind: true, amount: true, currency: true, method: true, note: true } } },
+    })
+  ).filter((b) => normalizeKey(b.supplierRef?.name ?? b.supplier ?? "") === ak);
+  if (!bs.length) throw new BizError(`找不到跟「${input.agent}」買的紀錄`);
+  const cats = new Set(bs.map((b) => b.categoryId));
+  if (!input.categoryId && cats.size > 1) throw new BizError(`「${input.agent}」有好幾個系列，請在前面寫系列，例：和服 ${input.agent} 境內運${input.amount}`);
+  const old = bs.flatMap((b) => b.costs.filter((c) => c.kind === "JP_DOMESTIC_SHIPPING").map((c) => ({ ...c, batchId: b.id })));
+  const batchId = old[0]?.batchId ?? bs[0].id;
+  const removed: JpCost[] = [];
+  for (const c of old) {
+    removed.push({ batchId: c.batchId, amount: c.amount, currency: c.currency, method: c.method, note: c.note });
+    await deleteBatchCost(t, actor, c.id);
+  }
+  const added = input.amount > 0 ? await addBatchCost(t, actor, { batchId, kind: "JP_DOMESTIC_SHIPPING", currency: "TWD", amount: input.amount, method: "BY_QTY", note: "日本境內運費平攤" }) : null;
+  const ids = bs.map((b) => b.id);
+  const costs = await t.batchCost.findMany({ where: { batchId: { in: ids } }, select: { kind: true, amount: true, currency: true } });
+  return { before: removed.reduce((a, c) => a + c.amount, 0), removed, addedId: (added as { id: string } | null)?.id ?? null, batchIds: ids, costs, money: await agentMoney(t, ids) };
+}
+
+export async function undoJpShip(t: Tx, actor: Actor, input: { addedId: string | null; removed: JpCost[] }) {
+  if (input.addedId) await deleteBatchCost(t, actor, input.addedId);
+  for (const c of input.removed) await addBatchCost(t, actor, { batchId: c.batchId, kind: "JP_DOMESTIC_SHIPPING", currency: c.currency as "TWD" | "JPY", amount: c.amount, method: c.method as "BY_QTY", note: c.note });
 }
 
 /** 代購退款：記在這個人跟這個代購「多轉了」的團上（最近的先）；退得比多轉的多就擋下來 */
