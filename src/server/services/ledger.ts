@@ -99,6 +99,9 @@ function findProduct0(ps: SeriesProduct[], text: string): Hit {
     if (ranked.length === 1 || (ranked.length > 1 && ranked[0].s - ranked[1].s >= 0.15)) return { status: "exact", product: ranked[0].p, candidates: [ranked[0].p] };
     if (ranked.length > 1) return { status: "ambiguous", product: null, candidates: ranked.slice(0, 8).map((x) => x.p) };
   }
+  // 官網名稱「和服吊飾娃-吉伊」：後面是角色、前面是款式。先找有這個角色的，再看款式字對到哪一個（吊飾娃≈吊娃）
+  const cs = charStyle(ps, k);
+  if (cs) return cs;
   // 少打字、順序不同：「醫生兔兔」→「醫生&護士 兔兔醫生 吊娃」；列出來給人選（不自動猜）
   const loose = ps.filter((p) => k.length >= 2 && p.keys.some((x) => subseq(k, x) || [...k].every((ch) => x.includes(ch))));
   const near = ps
@@ -107,6 +110,25 @@ function findProduct0(ps: SeriesProduct[], text: string): Hit {
     .sort((a, b) => b.s - a.s)
     .map((x) => x.p);
   return { status: "none", product: null, candidates: [...new Map([...loose, ...near].map((p) => [p.id, p])).values()].slice(0, 8) };
+}
+
+function charStyle(ps: SeriesProduct[], k: string): Hit | null {
+  if (k.length < 3) return null;
+  for (let L = k.length - 1; L >= 2; L--) {
+    const tail = k.slice(-L);
+    const style = k.slice(0, -L).replace(/飾/g, "");
+    if (!style) continue;
+    for (const ch of [tail, ...nickVariants(tail)]) {
+      const has = ps.filter((p) => p.bag.includes(ch));
+      if (!has.length) continue;
+      const score = (p: SeriesProduct) => [...style].filter((c) => p.bag.replace(ch, "").includes(c)).length;
+      const best = Math.max(...has.map(score));
+      const top = has.filter((p) => score(p) === best);
+      if (best > 0 && top.length === 1) return { status: "exact", product: top[0], candidates: top };
+      return { status: "ambiguous", product: null, candidates: (best > 0 ? top : has).slice(0, 8) };
+    }
+  }
+  return null;
 }
 
 export type ResolvedItem = {

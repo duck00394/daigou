@@ -1889,7 +1889,7 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
     if (!m) {
       if (/未購得|沒買到|未買到|未搶到|沒搶到|❌/.test(l)) section = "missed";
       else if (/購得|買到|搶到|✅/.test(l)) section = "got";
-      else if (section === "missed" && /^[・•●]/.test(l)) missed.push(l.replace(/^[・•●]\s*/, ""));
+      else if (section === "missed" && /^[・•●]/.test(l) && /[xX×✕]\s*\d|抽/.test(l)) missed.push(l.replace(/^[・•●]\s*/, ""));
       continue;
     }
     // 受注／受注版是同一個商品（只是出貨比較晚）

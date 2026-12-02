@@ -708,18 +708,24 @@ describe("LINE 記帳機器人：收款通知沒寫系列全名", () => {
 ・和服吊飾娃-獅薩 x1　$605
 ❌ 未購得的商品（不收費）
 ・和服吊飾娃-兔兔 x1
+・伏見店限定 舞妓吊飾娃-吉伊 x1
+
 💴 商品金額：$2,420
 🚚 日本境內運費平攤：$50
 💰 本次應付金額：$2,470
 🏦 銀行代碼：000（測試銀行）
 💳 帳號：0000000000000
+⚠️ 小提醒
+・轉帳時如果跳出「戶名暫時無法顯示」是正常的
 ・轉帳前請再核對一次銀行代碼＋帳號；不小心轉錯帳戶的話，星願無法協助追回`;
   it("看商品對到「藝妓&和服 本舖限定」；寫一部分名稱也可以", async () => {
     await bindAs("U1", jing);
     const [kim] = await tx(async (t) => {
       const k = (await saveCategory(t, actor, null, { name: "藝妓&和服 本舖限定" })).id;
       const m = (await saveCategory(t, actor, null, { name: "本舖 鎌倉店" })).id;
-      for (const ch of ["吉伊", "小八", "栗子", "獅薩", "兔兔"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 和服吊娃`, categoryIds: [k] });
+      // 跟實際一樣：吊娃一組、舞妓一組，角色名稱重複
+      for (const ch of ["吉伊", "小八", "栗子", "獅薩", "兔兔", "師傅"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 吊娃`, categoryIds: [k] });
+      for (const ch of ["吉伊", "小八", "兔兔"]) await createProduct(t, actor, { name: `藝妓&和服${ch} 舞妓`, categoryIds: [k] });
       for (const ch of ["吉伊", "兔兔"]) await createProduct(t, actor, { name: `大佛${ch}`, categoryIds: [m] });
       await t.supplier.create({ data: { name: "星願日本代購" } });
       await (await import("@/server/services/ledger")).saveAgentAlias(t, actor, "星願", "星願日本代購");
@@ -727,16 +733,21 @@ describe("LINE 記帳機器人：收款通知沒寫系列全名", () => {
     });
     const a = first(await send("U1", KIMONO));
     expect(a.text).toContain("收款通知：藝妓&和服 本舖限定｜星願日本代購");
-    expect(JSON.stringify(a.flex)).toContain("→ 藝妓&和服吉伊 和服吊娃");
+    expect(JSON.stringify(a.flex)).toContain("→ 藝妓&和服吉伊 吊娃");
+    expect(JSON.stringify(a.flex)).toContain("→ 藝妓&和服栗子 吊娃");
+    expect(JSON.stringify(a.flex)).not.toContain("對不到");
+    expect(JSON.stringify(a.flex)).toContain("伏見店限定 舞妓吊飾娃-吉伊");
+    expect(JSON.stringify(a.flex)).not.toContain("戶名暫時無法顯示");
     first(await tap("U1", "notice|no"));
     const b = first(await send("U1", `吉伊卡哇本舖\n${KIMONO}`));
     expect(b.text).toContain("收款通知：藝妓&和服 本舖限定");
     first(await tap("U1", "notice|no"));
     const c = first(await send("U1", `藝妓和服\n${KIMONO}`));
     expect(c.text).toContain("收款通知：藝妓&和服 本舖限定");
-    first(await tap("U1", "notice|yes"));
+    expect(first(await tap("U1", "notice|yes")).text).toContain("記好了");
     const v = await tx((t) => ledgerView(t, { categoryId: kim, owner: jing }));
     expect(v.rows[0].total).toBe(2470);
+    expect(v.rows[0].items.map((i) => i.name)).toEqual(["藝妓&和服吉伊 吊娃", "藝妓&和服小八 吊娃", "藝妓&和服栗子 吊娃", "藝妓&和服獅薩 吊娃"]);
   });
   it("對不出來、兩個系列都像：給按鈕選", async () => {
     await bindAs("U1", jing);
