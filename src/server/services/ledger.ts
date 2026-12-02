@@ -26,9 +26,17 @@ async function seriesProducts(t: Tx, categoryId: string): Promise<SeriesProduct[
   const ps = await t.product.findMany({ where: { archivedAt: null, categories: { some: { categoryId } } }, include: { aliases: true, productType: { select: { name: true } } }, orderBy: { name: "asc" } });
   // 這系列每個商品名稱前面都一樣的字（例：「醫生&護士」）：比對時拿掉，只看「師傅 醫生吊娃」這種有分別的部分
   const names = ps.map((p) => normalizeKey(p.name));
-  let lcp = names[0] ?? "";
-  for (const n of names) while (lcp && !n.startsWith(lcp)) lcp = lcp.slice(0, -1);
-  if (ps.length < 3 || lcp.length < 2) lcp = "";
+  // 一半以上（至少 3 個）商品都有的開頭字，取最長的
+  let lcp = "";
+  const need = Math.max(3, Math.ceil(names.length / 2));
+  for (const n of names)
+    for (let L = Math.min(n.length - 1, 12); L >= 2 && L > lcp.length; L--) {
+      const pre = n.slice(0, L);
+      if (names.filter((x) => x.startsWith(pre)).length >= need) {
+        lcp = pre;
+        break;
+      }
+    }
   return ps.map((p) => {
     const n = normalizeKey(p.name);
     return {
@@ -84,6 +92,13 @@ function findProduct0(ps: SeriesProduct[], text: string): Hit {
   if (inBag.length === 1) return { status: "exact", product: inBag[0], candidates: inBag };
   if (contains.length > 1) return { status: "ambiguous", product: null, candidates: inBag.length ? inBag : contains };
   if (inBag.length > 1) return { status: "ambiguous", product: null, candidates: inBag };
+  // 字差一點（官網寫「護士吊飾娃-兔兔」、這裡叫「兔兔 護士吊娃」）：打的字八成以上都有、而且明顯比別的像
+  if (k.length >= 4) {
+    const score = (p: SeriesProduct) => [...k].filter((ch) => p.bag.includes(ch)).length / k.length;
+    const ranked = ps.map((p) => ({ p, s: score(p) })).filter((x) => x.s >= 0.8).sort((a, b) => b.s - a.s);
+    if (ranked.length === 1 || (ranked.length > 1 && ranked[0].s - ranked[1].s >= 0.15)) return { status: "exact", product: ranked[0].p, candidates: [ranked[0].p] };
+    if (ranked.length > 1) return { status: "ambiguous", product: null, candidates: ranked.slice(0, 8).map((x) => x.p) };
+  }
   // 少打字、順序不同：「醫生兔兔」→「醫生&護士 兔兔醫生 吊娃」；列出來給人選（不自動猜）
   const loose = ps.filter((p) => k.length >= 2 && p.keys.some((x) => subseq(k, x) || [...k].every((ch) => x.includes(ch))));
   const near = ps
@@ -250,7 +265,7 @@ export async function previewLedger(t: Tx, input: { categoryId: string; text: st
 }
 
 export type CommitItem = { productId: string | null; newName?: string | null; qty: number; price: number | null; mark: Mark };
-export type CommitLine = { agent: string; items: CommitItem[]; paid: number; ship: number; extra2: number; need2: boolean; raw: string };
+export type CommitLine = { agent: string; items: CommitItem[]; paid: number; ship: number; extra2: number; need2: boolean; raw: string; jpShip?: number };
 
 /**
  * 記下來：每一行建一個採購團（這個人的、這個系列）；沒有的商品照名字新建
@@ -298,6 +313,7 @@ export async function commitLedger(t: Tx, actor: Actor, input: { categoryId: str
     for (const it of await t.purchaseBatchItem.findMany({ where: { batchId: b.id }, select: { id: true, qty: true } })) await t.purchaseBatchItem.update({ where: { id: it.id }, data: { confirmedQty: it.qty } });
     if (l.ship > 0) await addBatchCost(t, actor, { batchId: b.id, kind: "TW_DOMESTIC_SHIPPING", currency: "TWD", amount: l.ship, method: "BY_QTY", note: "賣貨便" });
     if (l.extra2 > 0) await addBatchCost(t, actor, { batchId: b.id, kind: "OTHER", currency: "TWD", amount: l.extra2, method: "BY_QTY", note: "二補" });
+    if ((l.jpShip ?? 0) > 0) await addBatchCost(t, actor, { batchId: b.id, kind: "JP_DOMESTIC_SHIPPING", currency: "TWD", amount: l.jpShip!, method: "BY_QTY", note: "日本境內運費平攤" });
     if (l.paid > 0) await addSupplierPayment(t, actor, { batchId: b.id, paidById: input.owner, paidAt: new Date(), amount: l.paid, currency: "TWD", note: LEDGER_TAG, dedupeKey: `ledger:${input.idemKey}:${b.id}` });
     // ❌ KOCA 上架、⭕ 賣貨便上架、✅ 已賣：記到哪一團的哪一項
     const bItems = await t.purchaseBatchItem.findMany({ where: { batchId: b.id }, select: { id: true, productId: true } });
@@ -669,7 +685,7 @@ export async function unrefundLedger(t: Tx, actor: Actor, parts: { batchId: stri
 export async function settleLedger(
   t: Tx,
   actor: Actor,
-  input: { owner: string | null; agent: string; categoryId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; reserveNote: string | null; confirm?: boolean; idemKey: string },
+  input: { owner: string | null; agent: string; categoryId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; reserveNote: string | null; confirm?: boolean; extra2?: number; idemKey: string },
 ) {
   // 改之前每一項「對單買到幾件」：復原時改回去
   const ak0 = normalizeKey(input.agent);
@@ -697,7 +713,18 @@ export async function settleLedger(
   }
   const before = await agentMoney(t, ids);
   const payIds: string[] = [];
-  const amount = Math.max(0, input.payAmount ?? (input.payRest ? before.due - input.reserve : 0));
+  // 二補：加到「需二補」的那一團（沒有就最後一團），標成二補已記
+  const costIds: string[] = [];
+  let before2 = before;
+  if ((input.extra2 ?? 0) > 0) {
+    const notes = await t.purchaseBatch.findMany({ where: { id: { in: ids } }, select: { id: true, notes: true }, orderBy: { createdAt: "asc" } });
+    const target = notes.find((b) => (b.notes ?? "").includes("需二補")) ?? notes[notes.length - 1];
+    const c = await addBatchCost(t, actor, { batchId: target.id, kind: "OTHER", currency: "TWD", amount: input.extra2!, method: "BY_QTY", note: "二補" });
+    costIds.push((c as { id: string }).id);
+    await t.purchaseBatch.update({ where: { id: target.id }, data: { notes: (target.notes ?? "").replace(/需二補/g, "二補已記") } });
+    before2 = await agentMoney(t, ids);
+  }
+  const amount = Math.max(0, input.payAmount ?? (input.payRest ? before2.due - input.reserve : 0));
   if (amount > 0) {
     const pay = await batchPaySummary(t, ids);
     let left = amount;
@@ -716,7 +743,6 @@ export async function settleLedger(
     if (b) await t.purchaseBatch.update({ where: { id: b.id }, data: { notes: [b.notes, `留 ${input.reserve} 走${input.reserveNote}`].filter(Boolean).join("\n") } });
   }
   // 「已付清3165 尾款65賣貨便」：付完以後還要再付 65 走賣貨便 → 不夠的記成賣貨便運費
-  const costIds: string[] = [];
   if (input.reserve > 0 && input.payAmount != null) {
     const mid = await agentMoney(t, ids);
     const extra = input.reserve - mid.due;
@@ -736,7 +762,15 @@ export async function settleLedger(
 export async function unsettleLedger(t: Tx, actor: Actor, input: { done: { batchItemId: string; qty: number }[]; payIds: string[]; confirmed?: { id: string; from: number }[]; costIds?: string[] }) {
   const { voidSupplierPayment } = await import("./supplier-payments");
   const { deleteBatchCost } = await import("./purchase");
-  for (const id of input.costIds ?? []) await deleteBatchCost(t, actor, id);
+  for (const id of input.costIds ?? []) {
+    const c = await t.batchCost.findUnique({ where: { id }, select: { batchId: true, note: true } });
+    await deleteBatchCost(t, actor, id);
+    // 復原二補：改回「需二補」
+    if (c?.note === "二補") {
+      const b = await t.purchaseBatch.findUnique({ where: { id: c.batchId }, select: { notes: true } });
+      if (b?.notes?.includes("二補已記")) await t.purchaseBatch.update({ where: { id: c.batchId }, data: { notes: b.notes.replace(/二補已記/g, "需二補") } });
+    }
+  }
   for (const id of input.payIds) await voidSupplierPayment(t, actor, id, "採購帳復原");
   await uncutLedger(t, actor, input.done);
   // 改回原本對單的狀態（恢復砍單會把加回來的算買到，這裡一起改回去）

@@ -571,3 +571,87 @@ describe("LINE 記帳機器人：規則看不懂交給 AI", () => {
     expect(first(await send("U1", "我剛剛把小芷的錢都匯過去了，五百塊")).text).toContain("看不懂");
   });
 });
+
+describe("LINE 記帳機器人：官網訂單複製貼上", () => {
+  it("・護士吊飾娃-兔兔 x1$515 這種格式", async () => {
+    await bindAs("U1", jing);
+    const cat = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const ch of ["師傅", "兔兔", "小甲蟲", "栗子", "獅薩"]) for (const ty of ["醫生吊娃", "護士吊娃"]) await createProduct(t, actor, { name: `醫生&護士${ch} ${ty}`, categoryIds: [c] });
+      return c;
+    });
+    const r0 = first(await send("U1", "診所\n星願\n・護士吊飾娃-兔兔 x1$515\n・護士吊飾娃-栗子饅頭 x1$515\n・護士吊飾娃-獅薩 x1    $515\n・護士吊飾娃-師傅 x1$515\n・護士吊飾娃-小甲蟲 x1$430\n・醫生吊飾娃-兔兔 x1$515\n・醫生吊飾娃-師傅 x1$515\n已付4330"));
+    expect(r0.text).toContain("收款通知：診所｜星願");
+    const r = first(await tap("U1", "notice|yes"));
+    expect(r.text).toContain("記好了：診所");
+    expect(r.text).toContain("應付 3,520");
+    expect(r.text).toContain("已轉 4,330");
+    const v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v.rows[0].items.map((i) => i.name)).toEqual(["醫生&護士兔兔 護士吊娃", "醫生&護士栗子 護士吊娃", "醫生&護士獅薩 護士吊娃", "醫生&護士師傅 護士吊娃", "醫生&護士小甲蟲 護士吊娃", "醫生&護士兔兔 醫生吊娃", "醫生&護士師傅 醫生吊娃"]);
+    // 總共$ 還是看得懂
+    expect(first(await send("U1", "診所\n小芷\n醫生師傅+醫生兔兔 各1\n總共$1000")).text).toContain("應付 1,000");
+  });
+});
+
+const NOTICE = `您好～「1127吉伊卡哇診所系列 第1彈」線上購得的收款通知 ✨
+以下是您線上購得的商品和匯款金額
+
+✅ 線上購得
+・護士吊飾娃-兔兔 x1（受注版）　$515
+・護士吊飾娃-栗子饅頭 x1（受注版）　$515
+・護士吊飾娃-獅薩 x1　$515
+・醫生吊飾娃-師傅 x1（受注版）　$515
+・近況報告磁鐵-休息中 x1　$145
+・翻翻便利貼-護士們 x1　$145
+・這種時候！！雷射貼紙組 x1　$175
+・手機貼紙-這樣就會治好吧 x1　$90
+📦 標示（受注版）的商品出貨比較晚
+
+❌ 未購得的商品（不收費）
+・手機貼紙-吃東西開心嗎 x1
+・迷你藥盒（全8種隨機）-單抽 2 抽
+
+💴 商品金額：$2,615
+🚚 日本境內運費平攤：$20
+💰 本次應付金額：$2,635
+🏦 銀行代碼：000（測試銀行）
+💳 帳號：0000000000000
+（不含二補，商品抵台秤重後會再另外通知）
+・轉帳前請再核對一次銀行代碼＋帳號；不小心轉錯帳戶的話，星願無法協助追回`;
+
+describe("LINE 記帳機器人：代購收款通知整段貼上", () => {
+  it("除了貼紙不要記；受注版是同一個商品；沒買到的不記", async () => {
+    await bindAs("U1", jing);
+    // 系列名稱在團名「1127吉伊卡哇診所系列 第1彈」裡：用 beforeEach 建的「診所系列」
+    await tx(async (t) => {
+      for (const ch of ["師傅", "兔兔", "栗子", "獅薩"]) for (const ty of ["醫生吊娃", "護士吊娃"]) await createProduct(t, actor, { name: `醫生&護士${ch} ${ty}`, categoryIds: [cat] });
+    });
+    first(await send("U1", "診所系列\n星願日本代購 醫生&護士兔兔護士吊娃*1"));
+    await tx((t) => import("@/server/services/ledger").then((m) => m.saveAgentAlias(t, actor, "星願", "星願日本代購")));
+    const a = first(await send("U1", `除了貼紙不要記\n${NOTICE}`));
+    expect(a.text).toContain("收款通知：診所系列｜星願日本代購");
+    expect(a.text).toContain("不記：這種時候！！雷射貼紙組、手機貼紙-這樣就會治好吧");
+    expect(a.text).toContain("記下來的應付 2,370");
+    const b = first(await tap("U1", "notice|yes"));
+    expect(b.text).toContain("還沒有：近況報告磁鐵休息中、翻翻便利貼護士們");
+    const c = first(await tap("U1", "pick|all|new"));
+    expect(c.text).toContain("記好了：診所系列");
+    const v = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    const row = v.rows.find((r) => r.items.length > 2)!;
+    expect(row.total).toBe(2370);
+    expect(row.items.map((i) => i.name).slice(0, 4)).toEqual(["醫生&護士兔兔 護士吊娃", "醫生&護士栗子 護士吊娃", "醫生&護士獅薩 護士吊娃", "醫生&護士師傅 醫生吊娃"]);
+    // 通知寫「不含二補」→ 需二補；之後「星願 二補150」加上去
+    expect(row.need2).toBe(true);
+    const d = first(await send("U1", "星願 診所系列 二補150"));
+    expect(d.text).toContain("應付 2,520");
+    const v2 = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    const row2 = v2.rows.find((r) => r.items.length > 2)!;
+    expect([row2.total, row2.need2]).toEqual([2520, false]);
+    // 復原：二補拿掉
+    const undo = /"data":"(undo\|[0-9a-f]+)"/.exec(JSON.stringify(d.flex))![1];
+    first(await tap("U1", undo));
+    const v3 = await tx((t) => ledgerView(t, { categoryId: cat, owner: jing }));
+    expect(v3.rows.find((r) => r.items.length > 2)!.total).toBe(2370);
+    expect(v3.rows.find((r) => r.items.length > 2)!.need2).toBe(true);
+  });
+});

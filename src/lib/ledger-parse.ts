@@ -22,7 +22,9 @@ const half = (s: string) =>
     .replace(/[＊✕✖×xX]/g, (c, i, all) => (/\d/.test(all[i + 1] ?? "") ? "*" : c))
     .replace(/＊/g, "*")
     .replace(/，/g, ",")
-    .replace(/[$＄]\s*(?=\d)/g, "")
+    .replace(/[$＄]\s*(?=\d)/g, " ")
+    .replace(/(總額|總共|共|已轉帳?|已付款?|已匯款?)\s+(?=\d)/g, "$1")
+    .replace(/^\s*[・•●▪︎◦\-－–]+\s*/, "")
     .replace(/\uFE0F/g, "");
 
 const num = (s: string) => Number(s.replace(/,/g, ""));
@@ -197,6 +199,8 @@ const plainLine = (r: string, rules: LedgerRules) => {
 const itemLine = (r: string) => /[+＋*×]|各\s*\d|[^\d\s]\d{1,2}(?!\d)/.test(half(r));
 /** 「醫生師傅1醫生兔兔1」→「醫生師傅*1 醫生兔兔*1」；「A+B 各1」→ 每個 1 隻 */
 function expandItems(h: string) {
+  // 官網訂單複製來的：「護士吊飾娃-兔兔 *1 515」→「護士吊飾娃兔兔515*1」（數量後面的 2～6 位數字是單價）
+  h = h.replace(/(\S+?)\s*\*(\d+)\s+(\d{2,6})(?=\s|$)/g, "$1$3*$2").replace(/(\D)-(?=\D)/g, "$1");
   let each: number | null = null;
   const e = /各\s*(\d+)\s*(?:隻|個)?/.exec(h);
   if (e) {

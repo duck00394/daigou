@@ -182,7 +182,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 }
 
 // ── 等使用者選的 ──
-type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
+type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; jpShip?: number; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[]; fromAi?: boolean };
@@ -243,6 +243,9 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
     const sm = text.match(/^(?:查)?庫存\s*(.*)$/s) ?? text.match(/^(.+?)\s*(?:的)?庫存$/s);
     if (sm) return await stock(t, owner, (sm[1] ?? "").trim(), 0);
     // 跟代購對完：「YUANS 大佛兔兔+栗子全砍，其餘已匯款，留20賣貨便」（上面可以加一行系列）
+    // 代購傳來的收款通知整段貼上（・品名 x1 $515）
+    const nt0 = await tryNotice(t, ev, owner, text);
+    if (nt0) return nt0;
     const pf = await tryProfit(t, owner, text, appUrl);
     if (pf) return pf;
     const sd = await trySeriesDone(t, ev, owner, text, appUrl);
@@ -307,6 +310,13 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
     const c = await t.category.findUnique({ where: { id: a }, select: { name: true } });
     if (!f || !c || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新傳一次。" }];
     return handleEvent(t, { lineUserId: ev.lineUserId, eventId: f.eventId, text: `${c.name}\n${f.text}`, newAgents: ev.newAgents }, appUrl);
+  }
+  if (kind === "notice") {
+    const f = await getJson<{ canonical: string; catId: string; jpShip: number; eventId: string; at: number }>(t, `linebot:notice:${ev.lineUserId}`);
+    await del(t, `linebot:notice:${ev.lineUserId}`);
+    if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新貼一次。" }];
+    if (a !== "yes") return [{ text: "好，沒有記。" }];
+    return ledger(t, { ...ev, eventId: f.eventId }, owner, { text: f.canonical, catId: f.catId, seriesFirst: false, seriesName: null, picks: {}, eventId: f.eventId, at: Date.now(), jpShip: f.jpShip }, appUrl);
   }
   if (kind === "ai") {
     const f = await getJson<{ command: string; eventId: string; text: string; at: number }>(t, `linebot:ai:${ev.lineUserId}`);
@@ -539,6 +549,11 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
       const q = it.status === "ambiguous" ? `「${it.text}」是哪一個？（${pv.lines[li].agent}）` : `「${cat.name}」沒有「${it.text}」。要新建，還是下面哪一個？（${pv.lines[li].agent}）`;
       return [{ text: `${q}\n（不記了就傳「取消」）`, quick: [...it.candidates.slice(0, 11).map((c) => ({ label: c.name, data: `pick|${k}|${c.id}` })), { label: `新建 ${it.text}`, data: `pick|${k}|new` }] }];
     }
+  // 要新建的名稱怪怪的（有・ $ * 數字）：多半是格式沒看懂，先交給 AI
+  if (plain.length && !p.allNew && plain.some((x) => /[・•*$＄]|\d/.test(x)) && (process.env.GEMINI_API_KEY || "").trim() && !ev.fromAi) {
+    await del(t, `linebot:pending:${ev.lineUserId}`);
+    return [await aiOrHelp(t, ev, owner, p.text)];
+  }
   if (plain.length) {
     await putJson(t, `linebot:pending:${ev.lineUserId}`, { ...p, at: Date.now() });
     return [{ text: `「${cat.name}」還沒有：${plain.join("、")}\n要全部新建嗎？（打錯字的話傳「取消」，改好再傳一次）`, quick: [{ label: "全部新建", data: "pick|all|new" }, { label: "取消", text: "取消" }] }];
@@ -563,6 +578,7 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
     ship: l.ship,
     extra2: l.extra2,
     need2: l.need2,
+    jpShip: li === 0 ? (p.jpShip ?? 0) : 0,
     items: l.items.map((it, ii) => {
       const pk = p.picks[`${li}-${ii}`];
       const pid = pk === "new" ? null : (pk ?? it.productId);
@@ -819,13 +835,13 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
   }
   const CUTX = new RegExp(`(${ALLCUT.source.slice(1, -1)}|${alt(rules.cut)})`);
   // 先把每一行拆好：代購、系列（同一行寫在代購前後都可以）、砍哪些、付多少、尾款
-  type Plan = { agent: string; catId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; note: string | null; confirm: boolean; skipped: string[] };
+  type Plan = { agent: string; catId: string | null; cuts: { text: string; qty: number | null }[]; payRest: boolean; payAmount: number | null; reserve: number; note: string | null; confirm: boolean; extra2: number; skipped: string[] };
   const plans: Plan[] = [];
   for (const line of body) {
     let words = line.split(/[\s，,。；;]+/).filter(Boolean);
     if (!words.length) return null;
     // 沒寫代購（「已轉3433 留20賣貨便」）：用剛剛記的那個代購、那個系列
-    const isClause = (w: string) => RESERVE.test(w) || PAYALL.test(w) || REST.test(w) || PAYNUM.test(w) || ALLCUT.test(w);
+    const isClause = (w: string) => RESERVE.test(w) || PAYALL.test(w) || REST.test(w) || PAYNUM.test(w) || ALLCUT.test(w) || /^(?:需)?二補\s*\d/.test(w);
     let lineCat0 = catId;
     if (isClause(words[0])) {
       const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
@@ -859,10 +875,17 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
         rest = words.slice(2);
       }
     }
-    const plan: Plan = { agent, catId: lineCat, cuts: [], payRest: false, payAmount: null, reserve: 0, note: null, confirm: false, skipped: [] };
+    const plan: Plan = { agent, catId: lineCat, cuts: [], payRest: false, payAmount: null, reserve: 0, note: null, confirm: false, extra2: 0, skipped: [] };
     let pend: string[] = [];
     let hasKey = false;
     for (let c of rest) {
+      // 「二補150」：代購通知的二補金額
+      const e2 = /^(?:需)?二補\s*([\d,]+)\s*元?$/.exec(c);
+      if (e2) {
+        plan.extra2 += Number(e2[1].replace(/,/g, ""));
+        hasKey = true;
+        continue;
+      }
       const r = RESERVE.exec(c);
       if (r) {
         plan.reserve += Number(r[1].replace(/,/g, ""));
@@ -935,7 +958,7 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
   let cat: string | null = catId;
   for (const [i, plan] of plans.entries()) {
     const { agent, cuts, payRest, payAmount, reserve, note, skipped } = plan;
-    const r = await settleLedger(t, BOT, { owner, agent, categoryId: plan.catId, cuts, payRest, payAmount, reserve, reserveNote: note, confirm: plan.confirm, idemKey: `${ev.eventId}:${i}` });
+    const r = await settleLedger(t, BOT, { owner, agent, categoryId: plan.catId, cuts, payRest, payAmount, reserve, reserveNote: note, confirm: plan.confirm, extra2: plan.extra2, idemKey: `${ev.eventId}:${i}` });
     cat = cat ?? r.categoryId;
     // 記住剛剛是哪個代購、哪個系列：下一句只打「已轉…」也知道是誰
     await putJson(t, `linebot:lastcat:${ev.lineUserId}`, { catId: plan.catId ?? r.categoryId, agent: r.agent });
@@ -951,6 +974,7 @@ async function trySettle(t: Tx, ev: BotEvent, owner: string, text: string, rules
       for (const d of r.done) b.push(pair(`${d.name} × ${d.qty}`, "砍單", { decoration: "line-through", color: MUTE }, { color: BAD }));
     }
     b.push(sep("lg"));
+    if (plan.extra2) b.push(pair("這次加上二補", `NT$ ${nt(plan.extra2)}`, { color: WARN }, { color: WARN }));
     b.push(pair("應付", `NT$ ${nt(m.total)}`, { weight: "bold" }, { weight: "bold" }));
     b.push(pair(r.paid ? `已轉帳（這次 ${nt(r.paid)}）` : "已轉帳", `NT$ ${nt(m.paid)}`));
     b.push(sep("lg"));
@@ -1709,7 +1733,8 @@ async function aiOrHelp(t: Tx, ev: BotEvent, owner: string, text: string): Promi
   const agents = [...new Set((await t.purchaseBatch.findMany({ where: { orderedById: owner }, orderBy: { createdAt: "desc" }, take: 200, select: { supplier: true, supplierRef: { select: { name: true } } } })).map((b) => b.supplierRef?.name ?? b.supplier ?? "").filter(Boolean))].slice(0, 40);
   const last = await getJson<{ catId: string; agent: string | null }>(t, `linebot:lastcat:${ev.lineUserId}`);
   const lastCat = last?.catId ? mine.find((c) => c.id === last.catId)?.name : null;
-  const r = await askAi(key, text, { series: mine.slice(0, 40).map((c) => c.name), agents, lastSeries: lastCat ?? null, lastAgent: last?.agent ?? null });
+  // 帳號、電話這種長數字不傳給 AI
+  const r = await askAi(key, text.replace(/\d[\d-]{7,}\d/g, "（已隱藏）"), { series: mine.slice(0, 40).map((c) => c.name), agents, lastSeries: lastCat ?? null, lastAgent: last?.agent ?? null });
   if (!r?.command) return smartHelp(t, owner, text);
   await putJson(t, `linebot:ai:${ev.lineUserId}`, { command: r.command, eventId: ev.eventId, text, at: Date.now() });
   const body: Record<string, unknown>[] = [
@@ -1727,14 +1752,14 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
   const prompt = [
     "你是代購記帳 LINE 機器人的翻譯員。把使用者的話改寫成機器人看得懂的「標準寫法」，只能用下面這些格式，不要自己發明：",
     "1. 記新的採購（多行）：第一行系列、第二行代購、第三行「角色*數量+角色*數量」、最後一行「總共金額」或「已轉金額」",
-    "2. 付錢給代購：「代購 已轉金額」；要指定系列寫「系列 代購 已轉金額」；還剩一點走賣貨便寫「代購 已轉金額 留20賣貨便」",
+    "2. 付錢給代購：「代購 已轉金額」；要指定系列寫「系列 代購 已轉金額」；還剩一點走賣貨便寫「代購 已轉金額 留20賣貨便」；說「錢都轉了／付清了」但沒講金額，寫「代購 已付清」",
     "3. 沒買到：「代購 角色沒買到」",
     "4. 對完代購（多行）：第一行系列、第二行「代購 角色+角色全砍，其餘已匯款」（可加「，留20賣貨便」）",
     "5. 代購退錢：「代購 已退款金額」",
     "6. 整個系列到貨或付清：「系列 已全部到貨」「系列 付款完成」",
     "7. 賣出：「賣 系列角色 *數量 $價錢 koca」（平台是 koca 或 賣貨便）；上架：「系列\\n角色*數量 koca上架」",
     "8. 查詢：「系列 庫存」「系列 總結」「系列 賺多少」「還欠多少」「已付款未到貨」「待出貨」「未確認」「在路上」",
-    "規則：系列、代購名稱盡量用下面清單裡的正確寫法；使用者沒說系列或代購時，用「上一次」的；數字照使用者說的，不要自己算或亂填；看不出是要記帳或查詢，command 就給 null。",
+    "規則：系列、代購名稱盡量用下面清單裡的正確寫法；使用者沒說系列或代購時，用「上一次」的；數字照使用者說的，不要自己算或亂填；不可以留下「金額」「數量」「角色」「系列」「代購」這種沒填的字；缺必要的數字就用不需要數字的寫法（例如「已付清」），真的不行 command 給 null；看不出是要記帳或查詢，command 就給 null。",
     `系列清單：${ctx.series.join("、") || "（沒有）"}`,
     `代購清單：${ctx.agents.join("、") || "（沒有）"}`,
     `上一次的系列：${ctx.lastSeries ?? "（沒有）"}；上一次的代購：${ctx.lastAgent ?? "（沒有）"}`,
@@ -1757,7 +1782,9 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
       const j = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
       const out = j.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
       const v = JSON.parse(out.replace(/^```(?:json)?|```$/g, "").trim()) as { command?: string | null; meaning?: string };
-      const command = typeof v.command === "string" ? v.command.replace(/\\n/g, "\n").trim().slice(0, 600) : null;
+      let command = typeof v.command === "string" ? v.command.replace(/\\n/g, "\n").trim().slice(0, 600) : null;
+      // 留了沒填的字（「已轉金額」）：不能照著記
+      if (command && /金額|數量|系列名稱|代購名稱|角色\*|角色\+/.test(command)) command = null;
       return { command: command || null, meaning: String(v.meaning ?? "").slice(0, 200) };
     } catch {
       return null;
@@ -1766,4 +1793,108 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
     }
   }
   return null;
+}
+
+// ── 代購的收款通知整段貼上：「✅ 線上購得 ・護士吊飾娃-兔兔 x1（受注版）$515 …❌ 未購得…」 ──
+// 可以在最前面或最後面加一句：「除了貼紙不要記」「貼紙不要記」「只記吊飾娃」；也可以加一行系列或代購名稱
+async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Promise<BotMessage[] | null> {
+  void owner;
+  const lines = text.split(/\r?\n/).map((x) => x.trim());
+  const ITEM = /^[・•●]\s*(.+?)\s*[xX×✕]\s*(\d+)\s*(?:[（(][^）)]*[）)])?\s*[$＄]\s*([\d,]+)/;
+  if (lines.filter((l) => ITEM.test(l)).length < 2) return null;
+  type It = { name: string; key: string; qty: number; price: number };
+  const got: It[] = [];
+  const missed: string[] = [];
+  let section: "got" | "missed" = "got";
+  for (const l of lines) {
+    const m = ITEM.exec(l);
+    if (!m) {
+      if (/未購得|沒買到|未買到|未搶到|沒搶到|❌/.test(l)) section = "missed";
+      else if (/購得|買到|搶到|✅/.test(l)) section = "got";
+      else if (section === "missed" && /^[・•●]/.test(l)) missed.push(l.replace(/^[・•●]\s*/, ""));
+      continue;
+    }
+    const name = m[1].replace(/[（(][^）)]*[）)]/g, "").replace(/\s+/g, "").trim();
+    const key = name.replace(/[-－–]/g, "");
+    if (section === "got") got.push({ name, key, qty: Number(m[2]), price: Number(m[3].replace(/,/g, "")) });
+    else missed.push(name);
+  }
+  if (!got.length) return null;
+  // 要記哪些：「除了貼紙不要記」「貼紙不要記」「不要記貼紙」「只記吊飾娃」
+  const words = (x: string) => x.split(/[、,，和跟及/／\s]+/).map((w) => w.trim()).filter((w) => w && !/^(其他|其餘|都|的|全部)$/.test(w));
+  const only = /只(?:要)?記\s*([^\n。！!]+?)(?:就好|而已|\n|。|$)/.exec(text);
+  const ex = /除了\s*([^\n，,。]+?)\s*(?:以外|之外)?\s*(?:都)?(?:不要記|不記|不用記)/.exec(text) ?? /([^\s\n，,。]+?)\s*(?:不要記|不記|不用記)/.exec(text) ?? /(?:不要記|不記|不用記)\s*([^\n，,。]+)/.exec(text);
+  const inc = only ? words(only[1]) : [];
+  const exc = !only && ex ? words(ex[1].replace(/^除了/, "")) : [];
+  const keep = got.filter((i) => (inc.length ? inc.some((w) => i.name.includes(w)) : !exc.some((w) => i.name.includes(w))));
+  const drop = got.filter((i) => !keep.includes(i));
+  if (!keep.length) return [{ text: "照你說的，這張通知裡沒有要記的商品。" }];
+  // 系列：通知裡「」的團名，或前三行裡寫的系列名稱（取最長的）
+  const cats = await activeCats(t);
+  const title = /「([^」]+)」/.exec(text)?.[1] ?? "";
+  const tk = normalizeKey(title);
+  const head = lines.slice(0, 3).map((l) => normalizeKey(l));
+  const cat = cats.filter((c) => { const n = normalizeKey(c.name); return n.length >= 2 && (tk.includes(n) || head.some((h) => h === n || h.startsWith(n))); }).sort((a, b) => b.name.length - a.name.length)[0] ?? null;
+  // 代購：通知裡出現的代購名稱（或記住的簡稱）
+  const sup = (await t.supplier.findMany({ select: { name: true } })).map((x) => x.name);
+  const full = normalizeKey(text);
+  let agent: string | null = sup.filter((n) => normalizeKey(n).length >= 2 && full.includes(normalizeKey(n))).sort((a, b) => b.length - a.length)[0] ?? null;
+  if (!agent) {
+    for (const w of words(lines.slice(0, 3).join(" "))) {
+      const a = await agentExact(t, w);
+      if (a) {
+        agent = a;
+        break;
+      }
+    }
+    if (!agent) {
+      const alias = /([^\s，,。！!]{2,8})無法協助|([^\s，,。！!]{2,8})傳的/.exec(text);
+      if (alias) agent = await agentExact(t, (alias[1] ?? alias[2]) as string);
+    }
+  }
+  if (!agent) {
+    // 上面自己寫的一行代購名稱（新的代購也可以）：「診所／星願／・護士吊飾娃…」
+    const headLine = lines.slice(0, 3).find((l) => l && !ITEM.test(l) && l.length <= 12 && !/[「」✅❌：:$＄]/.test(l) && (!cat || normalizeKey(l) !== normalizeKey(cat.name)));
+    if (headLine) agent = (await agentExact(t, headLine)) ?? headLine;
+  }
+  if (!cat || !agent) {
+    return [{ text: `看得懂這是收款通知，但${!cat ? "不知道是哪個系列" : ""}${!cat && !agent ? "、" : ""}${!agent ? "不知道是哪個代購" : ""}。\n請在最前面加一行再貼上，例：\n診所 星願 除了貼紙不要記` }];
+  }
+  const ship = /日本[^\n]*運費[^\n$＄\d]*[$＄]\s*([\d,]+)/.exec(text);
+  const jpShip = ship ? Number(ship[1].replace(/,/g, "")) : 0;
+  const goods = keep.reduce((a, i) => a + i.price * i.qty, 0);
+  const dropSum = drop.reduce((a, i) => a + i.price * i.qty, 0);
+  const due = /應付金額[^\n$＄\d]*[$＄]\s*([\d,]+)/.exec(text);
+  // 自己加的「已付4330」：一起記
+  const paidM = /(?:^|\n)\s*(?:已付|已轉|已匯)(?:款|帳)?\s*[$＄]?\s*([\d,]+)/.exec(text);
+  const paid = paidM ? Number(paidM[1].replace(/,/g, "")) : 0;
+  // 「不含二補，商品抵台秤重後會再另外通知」：標需二補
+  const need2 = /二補/.test(text);
+  const canonical = `${agent.replace(/\s+/g, "")} ${keep.map((i) => `${i.key}${i.price}*${i.qty}`).join(" ")}${paid ? ` 已轉${paid}` : ""}${need2 ? " 需二補" : ""}`;
+  await putJson(t, `linebot:notice:${ev.lineUserId}`, { canonical, catId: cat.id, jpShip, eventId: ev.eventId, at: Date.now() });
+  const body: Record<string, unknown>[] = [tx_(`要記的（${keep.length} 項）`, { size: "xs", color: MUTE, weight: "bold" })];
+  for (const i of keep) body.push(pair(`${i.name} × ${i.qty}`, nt(i.price * i.qty), { size: "sm" }));
+  if (jpShip) body.push(pair("日本境內運費平攤", nt(jpShip), { size: "sm", color: MUTE }, { color: MUTE }));
+  if (drop.length) {
+    body.push(sep());
+    body.push(tx_(`不記的（${exc.length ? `有「${exc.join("、")}」的` : `不是「${inc.join("、")}」的`}）`, { size: "xs", color: MUTE, weight: "bold" }));
+    for (const i of drop) body.push(pair(`${i.name} × ${i.qty}`, nt(i.price * i.qty), { size: "sm", decoration: "line-through", color: MUTE }, { color: MUTE }));
+  }
+  if (missed.length) {
+    body.push(sep());
+    body.push(tx_("代購沒買到（不收費、不記）", { size: "xs", color: MUTE, weight: "bold" }));
+    for (const m of missed) body.push(tx_(m, { size: "xs", color: MUTE }));
+  }
+  body.push(sep("lg"));
+  body.push(pair("記下來的應付", `NT$ ${nt(goods + jpShip)}`, { weight: "bold" }, { weight: "bold" }));
+  if (paid) body.push(pair("已轉", `NT$ ${nt(paid)}`));
+  if (need2) body.push(tx_(`不含二補：會標「需二補」，之後通知了傳「${agent} 二補金額」`, { size: "xxs", color: WARN, margin: "sm" }));
+  if (due) body.push(pair("通知上寫要付", `NT$ ${due[1]}`, { size: "xs", color: MUTE }, { size: "xs", color: MUTE }));
+  if (dropSum) body.push(tx_(`沒記的 NT$${nt(dropSum)} 不在帳上；付款時記「已轉」照實際匯出的金額就好`, { size: "xxs", color: MUTE, margin: "sm" }));
+  return [
+    {
+      text: `收款通知：${cat.name}｜${agent}\n要記：${keep.map((i) => `${i.name}×${i.qty}`).join("、")}${drop.length ? `\n不記：${drop.map((i) => i.name).join("、")}` : ""}\n記下來的應付 ${nt(goods + jpShip)}`,
+      flex: bubble(`收款通知・${cat.name}`, agent, body, [linkBtn("記下來", { type: "postback", data: "notice|yes", displayText: "記下來" }), linkBtn("取消", { type: "postback", data: "notice|no", displayText: "取消" })]),
+    },
+  ];
 }
