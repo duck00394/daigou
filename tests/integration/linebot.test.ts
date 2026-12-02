@@ -972,3 +972,26 @@ describe("LINE 記帳機器人：還欠多少 按按鈕付款、改運費", () =
     expect(JSON.stringify(st.flex)).toContain("缺貨");
   });
 });
+
+describe("LINE 記帳機器人：自己打的明細（已付＋留賣貨便）", () => {
+  it("診所／yy／醫生兔兔受注$570…其他沒買到／已付1585 留20賣貨便：當成收款通知，不會把「留20賣貨便」當代購", async () => {
+    await bindAs("U1", jing);
+    const clinic = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const nm of ["醫生兔兔", "護士栗子", "小甲蟲"]) await createProduct(t, actor, { name: nm, categoryIds: [c] });
+      await t.supplier.create({ data: { name: "YY Select" } });
+      return c;
+    });
+    const msg = "診所\nyy\n醫生兔兔受注$570\n護士栗子$570\n小甲蟲$465\n其他沒買到\n已付1585 留20賣貨便";
+    const q = first(await send("U1", msg));
+    expect(JSON.stringify(q)).not.toContain("留20賣貨便」");
+    const a = /"data":"(afix\|[^"]+)"/.exec(JSON.stringify(q)) ? first(await tap("U1", /"data":"(afix\|[^"]+)"/.exec(JSON.stringify(q))![1])) : q;
+    expect(a.text).toContain("收款通知：診所｜YY Select");
+    const r = (await tap("U1", "notice|yes"))!;
+    expect(r.map((m) => m.text).join("\n")).toContain("記好了：診所");
+    const v = await tx((t) => ledgerView(t, { categoryId: clinic, owner: jing }));
+    expect(v.rows[0].total).toBe(1605);
+    expect(v.rows[0].agent).toBe("YY Select");
+    expect(v.rows[0].paid).toBe(1585);
+  });
+});

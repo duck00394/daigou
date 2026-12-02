@@ -636,6 +636,11 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
     await del(t, `linebot:pending:${ev.lineUserId}`);
     return [await aiOrHelp(t, ev, owner, p.text)];
   }
+  // 代購名稱怪怪的（「留20賣貨便」「已付1585」這種被當成代購）：格式沒看懂，交給 AI，不要亂記
+  if (!ev.fromAi && (process.env.GEMINI_API_KEY || "").trim() && pv.lines.some((l) => /\d|賣貨便|運費|已付|已轉|已匯|沒買到/.test(l.agent))) {
+    await del(t, `linebot:pending:${ev.lineUserId}`);
+    return [await aiOrHelp(t, ev, owner, p.text)];
+  }
   const bad = pv.lines.find((l) => l.noAgent);
   if (bad) {
     await del(t, `linebot:pending:${ev.lineUserId}`);
@@ -2011,7 +2016,8 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
   const lines = text.split(/\r?\n/).map((x) => x.trim());
   // 官網格式「・名稱 x1（受注版）$515」；或代購自己打的明細「醫生兔兔受注$570」（沒有數量就是 1 個，要有「匯款／總金額／明細」這種字才算）
   const BUL = /^[・•●]\s*(.+?)\s*[xX×✕]\s*(\d+)\s*(?:[（(][^）)]*[）)])?\s*[$＄]\s*([\d,]+)/;
-  const loose = /匯款|總金額|明細|應付/.test(text);
+  // 自己打的「已付1585 留20賣貨便」「其他沒買到」也算（不然整段會被當成一行一個代購，拆錯）
+  const loose = /匯款|總金額|明細|應付|已付|已轉|已匯|沒買到|未買到|沒搶到/.test(text);
   const PLAIN = /^[・•●]?\s*([^\s$＄：:][^$＄：:]*?)\s*(?:[xX×✕*]\s*(\d+))?\s*(?:[（(][^）)]*[）)])?\s*[$＄]\s*([\d,]+)\s*$/;
   const NOT_ITEM = /總|金額|運費|應付|匯款|已付|已轉|已匯|剩下|賣貨便/;
   const ITEM = { test: (l: string) => !!itemOf(l), exec: (l: string) => itemOf(l) };
