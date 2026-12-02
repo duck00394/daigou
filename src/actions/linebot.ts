@@ -45,3 +45,12 @@ export async function clearUnknownAction() {
     return { ok: true };
   });
 }
+
+/** 記住的說法：忘掉一個（之後再打這種寫法，會重新交給 AI） */
+export async function forgetLearnedAction(key: string) {
+  const v = z.string().min(1).max(2000).parse(key);
+  return run(async (a) => {
+    await tx((t) => B.forgetLearned(t, a, v));
+    return { ok: true };
+  });
+}

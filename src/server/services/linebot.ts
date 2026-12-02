@@ -227,6 +227,47 @@ export async function clearUnknown(t: Tx, a: Actor) {
   await audit(t, a, "linebot.unknown.clear", "AppSetting", UNKNOWN, {});
 }
 
+// ── 記住的說法：AI 整理過、你按了「對」的句子。下次打一樣的寫法（只有數字不同也算）就直接照記，不用再問 AI ──
+const LEARNED = "linebot:learned";
+export type Learned = { key: string; text: string; cmd: string; at: number; uses: number };
+const NUM = /\d[\d,]*/g;
+/** 比對用：空白統一、數字換成 #（金額不同也算同一種寫法） */
+const learnKey = (s: string) => s.trim().replace(/\r?\n+/g, "\n").replace(/[ \t　]+/g, " ").replace(NUM, "#").toLowerCase();
+async function learn(t: Tx, text: string, cmd: string) {
+  const nums = (text.match(NUM) ?? []).map((x) => x.replace(/,/g, ""));
+  // 標準寫法裡的數字，是原句第幾個數字就換成 {第幾個}；原句沒有的數字照抄
+  const tpl = cmd.replace(NUM, (x) => {
+    const i = nums.indexOf(x.replace(/,/g, ""));
+    return i >= 0 ? `{${i}}` : x;
+  });
+  const key = learnKey(text);
+  const list = ((await getJson<Learned[]>(t, LEARNED)) ?? []).filter((x) => x.key !== key);
+  list.unshift({ key, text: maskPrivate(text).slice(0, 400), cmd: tpl.slice(0, 600), at: Date.now(), uses: 0 });
+  await putJson(t, LEARNED, list.slice(0, 200));
+}
+/** 打的句子是記住的寫法：回傳換好數字的標準寫法 */
+async function recall(t: Tx, text: string): Promise<string | null> {
+  const list = (await getJson<Learned[]>(t, LEARNED)) ?? [];
+  const key = learnKey(text);
+  const hit = list.find((x) => x.key === key);
+  if (!hit) return null;
+  const nums = (text.match(NUM) ?? []).map((x) => x.replace(/,/g, ""));
+  let bad = false;
+  const cmd = hit.cmd.replace(/\{(\d+)\}/g, (_, i) => nums[Number(i)] ?? ((bad = true), ""));
+  if (bad) return null;
+  hit.uses += 1;
+  await putJson(t, LEARNED, list);
+  return cmd;
+}
+export async function listLearned(t: Tx): Promise<Learned[]> {
+  return (await getJson<Learned[]>(t, LEARNED)) ?? [];
+}
+export async function forgetLearned(t: Tx, a: Actor, key: string) {
+  const list = ((await getJson<Learned[]>(t, LEARNED)) ?? []).filter((x) => x.key !== key);
+  await putJson(t, LEARNED, list);
+  await audit(t, a, "linebot.learned.forget", "AppSetting", LEARNED, { key });
+}
+
 // ── 主程式：收到一則文字或按鈕 ──
 export type BotEvent = { lineUserId: string; eventId: string; text?: string; postback?: string; displayName?: string | null; newAgents?: string[]; fromAi?: boolean; allSeries?: boolean };
 
@@ -284,6 +325,11 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
       const n = num[1].replace(/,/g, "");
       if (aw.kind === "jp") return (await tryJpShip(t, ev, owner, `${cn ? `${cn} ` : ""}${ag} 境內運${n}`, appUrl)) ?? [{ text: "沒有改成功，請重新按一次。" }];
       return (await handleEvent(t, { ...ev, text: `${cn ? `${cn}\n` : ""}${ag} 已轉${n}${num[2] ? ` 留${num[2].replace(/,/g, "")}賣貨便` : ""}`, allSeries: !aw.catId }, appUrl)) ?? [];
+    }
+    // 之前 AI 整理過、你按了「對」的寫法：直接照記（不用再問 AI）
+    if (!ev.fromAi) {
+      const cmd = await recall(t, text);
+      if (cmd) return (await handleEvent(t, { ...ev, text: cmd, fromAi: true }, appUrl)) ?? [];
     }
     // 已付款、還沒到貨：「已付款未到貨」「付了沒到」「鎌倉 已付未到」
     const pu = text.match(/^(.*?)\s*(?:已付款?|已轉帳?|付了|付清|已付清)\s*(?:但|，|,)?\s*(?:未|沒|還沒|尚未)(?:有)?(?:到貨|到|收到)(?:的)?(?:有哪些|有什麼|嗎|？|\?)*$/s) ?? text.match(/^(.*?)\s*(?:未到貨|還沒到)(?:但|，|,)?\s*(?:已付款?|已付|付了)(?:的)?(?:有哪些|嗎|？|\?)*$/s);
@@ -429,6 +475,8 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
       await logUnknown(t, f.text, "AI 猜錯", f.command);
       return [await smartHelp(t, owner, f.text)];
     }
+    // 記住這個說法：下次一樣的寫法直接照記
+    await learn(t, f.text, f.command);
     // 照 AI 整理的寫法跑一次（之後的確認、復原都跟平常一樣）
     return handleEvent(t, { lineUserId: ev.lineUserId, eventId: `ai:${f.eventId}`, text: f.command, newAgents: ev.newAgents, fromAi: true }, appUrl);
   }

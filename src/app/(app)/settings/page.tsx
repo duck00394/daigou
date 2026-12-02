@@ -16,8 +16,8 @@ import { formatRate } from "@/lib/money";
 import { ShippingMethods } from "./shipping";
 import { ModePicker } from "@/components/mode";
 import { listShippingMethods } from "@/server/services/shipping-methods";
-import { listBindings, listUnknown } from "@/server/services/linebot";
-import { LineBotBind, LineBotUnknown } from "./line-bot";
+import { listBindings, listLearned, listUnknown } from "@/server/services/linebot";
+import { LineBotBind, LineBotLearned, LineBotUnknown } from "./line-bot";
 import { LedgerRulesForm } from "./ledger-rules";
 import { getLedgerRules } from "@/server/services/ledger";
 import { DEFAULT_RULES } from "@/lib/ledger-parse";
@@ -58,6 +58,7 @@ export default async function Settings() {
   const meName = me ? (operators.find((o) => o.id === me)?.name ?? null) : null;
   const bindings = me ? await tx((t) => listBindings(t, me)) : [];
   const unknown = await tx((t) => listUnknown(t));
+  const learned = await tx((t) => listLearned(t));
   const ledgerRules = await tx((t) => getLedgerRules(t));
   const botOn = !!(process.env.LINE_BOT_CHANNEL_SECRET?.trim() && process.env.LINE_BOT_ACCESS_TOKEN?.trim());
   return (
@@ -98,6 +99,7 @@ export default async function Settings() {
           <Section title="LINE 記帳機器人">
             <LineBotBind meName={meName} bindings={bindings.map((b) => ({ lineUserId: b.lineUserId, name: b.name }))} configured={botOn} />
             <LineBotUnknown items={unknown} />
+            <LineBotLearned items={learned} />
           </Section>
           <div id="ledger-rules" className="scroll-mt-20">
             <Section title="記帳寫法（採購帳、LINE 機器人）">

@@ -561,7 +561,16 @@ describe("LINE 記帳機器人：規則看不懂交給 AI", () => {
       const b = first(await tap("U1", "ai|yes"));
       expect(b.text).toContain("付清");
       expect(await prisma.supplierPayment.count()).toBe(1);
-      // 「不是」：回到範例
+      // 按過「對」：一樣的說法直接照記，不再問 AI
+      const calls = fetchMock.mock.calls.length;
+      expect(first(await send("U1", "我剛剛把小芷的錢都匯過去了，五百塊")).text).not.toContain("AI 判斷");
+      expect(fetchMock.mock.calls.length).toBe(calls);
+      expect(await prisma.supplierPayment.count()).toBe(2);
+      // 忘掉以後又會問 AI；「不是」：回到範例
+      const { forgetLearned, listLearned } = await import("@/server/services/linebot");
+      const l = await tx((t) => listLearned(t));
+      expect(l[0].uses).toBe(1);
+      await tx((t) => forgetLearned(t, actor, l[0].key));
       first(await send("U1", "我剛剛把小芷的錢都匯過去了，五百塊"));
       expect(first(await tap("U1", "ai|no")).text).toContain("看不懂");
     } finally {
@@ -1106,5 +1115,29 @@ describe("LINE 記帳機器人：整個代購都沒買到", () => {
     const v = await tx((t) => ledgerView(t, { categoryId: xmas, owner: jing }));
     expect(v.rows.filter((x) => x.agent === "YY Select").every((x) => x.items.length === 0)).toBe(true);
     expect(v.rows.find((x) => x.agent === "星願")?.items.length).toBe(1);
+  });
+});
+
+describe("LINE 記帳機器人：記住的說法，數字不同也照記", () => {
+  it("小芷那邊匯了500 → 記住；小芷那邊匯了800 直接記 800", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      await createProduct(t, actor, { name: "醫生師傅", categoryIds: [c] });
+    });
+    first(await send("U1", "診所\n小芷\n醫生師傅*1\n總共2000"));
+    const { vi } = await import("vitest");
+    process.env.GEMINI_API_KEY = "test-key";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ command: "小芷 已轉500", meaning: "付給小芷 500 元" }) }] } }] }), { status: 200 })));
+    try {
+      first(await send("U1", "小芷那邊我匯了500喔"));
+      await tap("U1", "ai|yes");
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.GEMINI_API_KEY;
+    }
+    const r = first(await send("U1", "小芷那邊我匯了800喔"));
+    expect(r.text).toContain("已轉帳 1,300");
+    expect(await prisma.supplierPayment.count()).toBe(2);
   });
 });
