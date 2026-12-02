@@ -159,11 +159,20 @@ function matchCats(cats: Cat[], q: string): Cat[] {
   const exact = cats.filter((c) => normalizeKey(c.name) === k);
   if (exact.length) return exact;
   if (k.length < 2) return [];
-  return cats.filter((c) => {
+  const hit = cats.filter((c) => {
     const n = normalizeKey(c.name);
     return n.includes(k) || k.includes(n);
   });
+  if (hit.length || k.length < 3) return hit;
+  // 少打幾個字：「聖誕市集」→「2026 聖誕節市集」（字的順序一樣、中間少了幾個字）
+  return cats.filter((c) => inOrder(k, normalizeKey(c.name)));
 }
+/** q 的每個字照順序都出現在 n 裡 */
+const inOrder = (q: string, n: string) => {
+  let i = 0;
+  for (const ch of n) if (ch === q[i]) i++;
+  return i === q.length;
+};
 const similarCats = (cats: Cat[], q: string) =>
   cats
     .map((c) => ({ c, s: similarity(normalizeKey(c.name), normalizeKey(q)) }))
@@ -297,6 +306,9 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
     if (js) return js;
     const pf = await tryProfit(t, owner, text, appUrl);
     if (pf) return pf;
+    // 「聖誕市集\nYY\n全部沒買到」「YY Select 都沒買到」：這個代購（這個系列）的全部砍單
+    const ca = await tryCutAll(t, ev, owner, text, appUrl);
+    if (ca) return ca;
     const sd = await trySeriesDone(t, ev, owner, text, appUrl);
     if (sd) return sd;
     const st = await trySettle(t, ev, owner, text, rules, appUrl);
@@ -314,6 +326,14 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
       const toks = body.split(/[\s、,+＋]+/).filter(Boolean);
       if (toks.length >= 2) return await cutItems(t, ev, owner, toks[0], toks.slice(1), appUrl);
       return [{ text: "要寫哪個代購、哪個角色沒買到，例：QQ 醫生師傅沒買到" }];
+    }
+    // 剛剛問「是哪個系列」，直接打系列名稱回答（沒按按鈕）：當成選了那個系列
+    const pend = await getJson<Pending>(t, `linebot:pending:${ev.lineUserId}`);
+    if (pend && !pend.catId && pend.seriesName && !/\n/.test(text.trim()) && !/[*＊+＋$＄]/.test(text) && Date.now() - pend.at <= PENDING_MIN * 60_000) {
+      // 打的字要是系列名稱本身或其中一部分（多打了別的字就不是在回答）
+      const k = normalizeKey(text);
+      const hit = matchCats(await activeCats(t), text).filter((c) => normalizeKey(c.name).includes(k) || inOrder(k, normalizeKey(c.name)));
+      if (hit.length === 1) return await ledger(t, ev, owner, { ...pend, catId: hit[0].id, at: Date.now() }, appUrl);
     }
     // 其他都當採購帳
     await del(t, `linebot:pending:${ev.lineUserId}`);
@@ -979,6 +999,37 @@ async function cutItems(t: Tx, ev: BotEvent, owner: string, agent0: string, toks
   });
   const r = await cutLedger(t, BOT, { owner, agent, items });
   return [await cutCard(t, ev, owner, agent, r, appUrl)];
+}
+
+const ALLMISS = /(全部|通通|整團|全都|都|全)\s*(沒有?買到|沒有?搶到|未買到|未購得|被砍單?|砍單|砍掉|砍了|沒中)/;
+async function tryCutAll(t: Tx, ev: BotEvent, owner: string, text: string, appUrl: string): Promise<BotMessage[] | null> {
+  const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+  if (!lines.length || lines.length > 3 || /\d{2,}|[*＊+＋]/.test(text) || !ALLMISS.test(text)) return null;
+  const mine = await myCats(t, owner);
+  const all = await activeCats(t);
+  // 拿掉「全部沒買到」，剩下的是系列、代購（一行一個，或同一行用空白分開）
+  const rest = lines.map((l) => l.replace(ALLMISS, " ").replace(/[，,。！!]/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
+  if (!rest.length) return null;
+  let catIds: string[] | null = null;
+  let agentText = "";
+  for (const l of rest) {
+    const h: Cat[] = catIds ? [] : matchCats(mine.length ? mine : all, l);
+    if (h.length === 1 && rest.length > 1) catIds = [h[0].id];
+    else agentText = agentText ? `${agentText} ${l}` : l;
+  }
+  if (!agentText) return null;
+  const agent = await agentOf(t, agentText, { owner });
+  const cats = catIds ?? mine.map((c) => c.id);
+  const out: BotMessage[] = [];
+  for (const catId of cats) {
+    const v = await ledgerView(t, { categoryId: catId, owner });
+    const items = v.rows.filter((r) => normalizeKey(r.agent) === normalizeKey(agent)).flatMap((r) => r.items.map((i) => ({ text: i.name, qty: i.qty })));
+    if (!items.length) continue;
+    const merged = [...items.reduce((m, i) => m.set(i.text, (m.get(i.text) ?? 0) + i.qty), new Map<string, number>())].map(([text, qty]) => ({ text, qty }));
+    out.push(await cutCard(t, ev, owner, agent, await cutLedger(t, BOT, { owner, agent, items: merged, categoryId: catId }), appUrl));
+  }
+  if (!out.length) return [{ text: `${agent}${catIds ? `在「${mine.find((c) => c.id === catIds![0])?.name ?? ""}」` : ""}沒有還沒砍的商品。` }];
+  return out.slice(0, 5);
 }
 
 async function cutCard(t: Tx, ev: BotEvent, owner: string, agent: string, r: Awaited<ReturnType<typeof cutLedger>>, appUrl: string): Promise<BotMessage> {

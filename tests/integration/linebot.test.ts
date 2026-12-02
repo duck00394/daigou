@@ -6,7 +6,7 @@ import { actor, resetDb } from "../helpers";
 import { ensureDefaultOperators } from "@/server/services/operators";
 import { saveCategory, createProduct } from "@/server/services/catalog";
 import { createBindCode, handleEvent, listBindings, verifyLineSignature, type BotMessage } from "@/server/services/linebot";
-import { ledgerView } from "@/server/services/ledger";
+import { ledgerView, commitLedger } from "@/server/services/ledger";
 import { checkIntegrity } from "@/server/services/integrity";
 
 let cat: string;
@@ -1078,5 +1078,33 @@ describe("LINE 記帳機器人：收款通知寫「其他都沒買到」", () =>
     expect(v.totals.paid).toBe(1585);
     expect(v.totals.due).toBe(0);
     expect(v.totals.keep).toBe(20);
+  });
+});
+
+describe("LINE 記帳機器人：整個代購都沒買到", () => {
+  it("聖誕市集／YY／全部沒買到：系列少打字也對得到，代購有空白也可以，全部砍單；打系列名稱回答也可以", async () => {
+    await bindAs("U1", jing);
+    const ids: Record<string, string> = {};
+    const xmas = await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "2026 聖誕節市集" })).id;
+      for (const nm of ["聖誕吉伊", "聖誕兔兔"]) ids[nm] = (await createProduct(t, actor, { name: nm, categoryIds: [c] })).id;
+      await t.supplier.create({ data: { name: "YY Select" } });
+      await t.supplier.create({ data: { name: "星願" } });
+      return c;
+    });
+    await tx((t) => commitLedger(t, actor, { categoryId: xmas, owner: jing, idemKey: "xmas-yy-1", lines: [{ agent: "YY Select", raw: "x", paid: 0, ship: 0, extra2: 0, need2: false, items: [{ productId: null, newName: "聖誕吉伊", qty: 2, price: 500, mark: null }, { productId: null, newName: "聖誕兔兔", qty: 1, price: 500, mark: null }].map((i) => ({ ...i, productId: ids[i.newName], newName: null })) }] }));
+    // 剛剛問系列時直接打名稱回答
+    const q = first(await send("U1", "聖誕喔\n星願 聖誕吉伊500"));
+    expect(q.text).toContain("系列");
+    expect(first(await send("U1", "2026 聖誕節市集")).text).toContain("記好了");
+    const r = await send("U1", "聖誕市集\nYY\n全部沒買到");
+    expect(JSON.stringify(r)).toContain("YY Select");
+    const pick = /"data":"(afix\|\d+)"/.exec(JSON.stringify(r));
+    const c = pick ? first(await tap("U1", pick[1])) : first(r);
+    expect(c.text).toContain("砍單：YY Select");
+    expect(c.text).toContain("聖誕吉伊×2");
+    const v = await tx((t) => ledgerView(t, { categoryId: xmas, owner: jing }));
+    expect(v.rows.filter((x) => x.agent === "YY Select").every((x) => x.items.length === 0)).toBe(true);
+    expect(v.rows.find((x) => x.agent === "星願")?.items.length).toBe(1);
   });
 });
