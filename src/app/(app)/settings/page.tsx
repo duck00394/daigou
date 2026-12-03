@@ -17,7 +17,7 @@ import { ShippingMethods } from "./shipping";
 import { ModePicker } from "@/components/mode";
 import { listShippingMethods } from "@/server/services/shipping-methods";
 import { listBindings, listLearned, listUnknown } from "@/server/services/linebot";
-import { LineBotBind, LineBotLearned, LineBotUnknown } from "./line-bot";
+import { ClaudeKey, LineBotBind, LineBotLearned, LineBotUnknown } from "./line-bot";
 import { LedgerRulesForm } from "./ledger-rules";
 import { getLedgerRules } from "@/server/services/ledger";
 import { DEFAULT_RULES } from "@/lib/ledger-parse";
@@ -56,7 +56,8 @@ export default async function Settings() {
   const me = await getMe();
   const pins = await getNavPins(prisma, me);
   const meName = me ? (operators.find((o) => o.id === me)?.name ?? null) : null;
-  const bindings = me ? await tx((t) => listBindings(t, me)) : [];
+  const bindings = me ? (await tx((t) => listBindings(t, me))).filter((b) => !b.lineUserId.startsWith("claude-")) : [];
+  const claudeKey = me ? await tx(async (t) => (await import("@/server/services/claude-api")).claudeTokenInfo(t, me)) : null;
   const unknown = await tx((t) => listUnknown(t));
   const learned = await tx((t) => listLearned(t));
   const ledgerRules = await tx((t) => getLedgerRules(t));
@@ -100,6 +101,9 @@ export default async function Settings() {
             <LineBotBind meName={meName} bindings={bindings.map((b) => ({ lineUserId: b.lineUserId, name: b.name }))} configured={botOn} />
             <LineBotUnknown items={unknown} />
             <LineBotLearned items={learned} />
+          </Section>
+          <Section title="在 Claude 對話裡記帳">
+            <ClaudeKey meName={meName} info={claudeKey} />
           </Section>
           <div id="ledger-rules" className="scroll-mt-20">
             <Section title="記帳寫法（採購帳、LINE 機器人）">

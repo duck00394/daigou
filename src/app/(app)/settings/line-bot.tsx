@@ -2,7 +2,7 @@
 // 設定 → LINE 記帳機器人：產生綁定碼，在機器人聊天室傳「綁定 123456」
 import { useState } from "react";
 import { Button, notify, useRun } from "@/components/client";
-import { clearUnknownAction, createBindCodeAction, forgetLearnedAction, setupRichMenuAction, unbindLineAction } from "@/actions/linebot";
+import { clearUnknownAction, createBindCodeAction, createClaudeTokenAction, forgetLearnedAction, revokeClaudeTokenAction, setupRichMenuAction, unbindLineAction } from "@/actions/linebot";
 
 export function LineBotBind({ meName, bindings, configured }: { meName: string | null; bindings: { lineUserId: string; name: string }[]; configured: boolean }) {
   const { run, pending } = useRun();
@@ -125,5 +125,43 @@ export function LineBotLearned({ items }: { items: Learned[] }) {
         </div>
       )}
     </details>
+  );
+}
+
+/** 給 Claude 用的鑰匙：在 Claude 對話裡直接記帳／查詢（跟 LINE 機器人同一套寫法，記成「我」的） */
+export function ClaudeKey({ meName, info }: { meName: string | null; info: { at: number; last: number | null } | null }) {
+  const { run, pending } = useRun();
+  const [got, setGot] = useState<{ token: string; url: string } | null>(null);
+  if (!meName) return <p className="text-[14px] text-mute">先在「經營者管理」下面選「這支手機是誰在用」，才知道要記成誰的。</p>;
+  const when = (n: number) => new Date(n).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+  const msg = got ? `代購 APP 記帳入口：${got.url}\n鑰匙：${got.token}\n（先用 GET 讀這個網址看用法）` : "";
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(msg);
+      notify("複製好了，貼到新的 Claude 對話", "ok");
+    } catch {
+      notify("這台裝置不能直接複製，請長按文字自己選");
+    }
+  };
+  return (
+    <div className="space-y-2 text-[14px]">
+      <p className="text-ink-2">產生鑰匙後貼給 Claude，就能在對話裡直接幫你記帳、查還欠多少。記的都算「{meName}」的，每張記好的卡片一樣可以復原。</p>
+      {info && !got && (
+        <p className="text-mute">
+          已經有鑰匙（{when(info.at)} 產生{info.last ? `，最後用在 ${when(info.last)}` : "，還沒用過"}）。忘了的話重新產生，舊的會失效。
+        </p>
+      )}
+      {got && (
+        <div className="space-y-2 rounded-lg bg-ai-soft px-3 py-2">
+          <p className="whitespace-pre-wrap break-all select-all text-[13px]">{msg}</p>
+          <p className="text-[12.5px] text-warn">只會顯示這一次。鑰匙等於可以改你的帳，不要貼到別的地方。</p>
+          <Button small onClick={copy}>全部複製</Button>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button loading={pending} onClick={() => run(() => createClaudeTokenAction(), { onOk: (d) => setGot(d) })}>{info ? "重新產生鑰匙" : "產生鑰匙"}</Button>
+        {info && <Button loading={pending} onClick={() => run(() => revokeClaudeTokenAction(), { success: "停用了，用那把鑰匙不能再記", onOk: () => setGot(null) })}>停用</Button>}
+      </div>
+    </div>
   );
 }

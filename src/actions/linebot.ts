@@ -54,3 +54,27 @@ export async function forgetLearnedAction(key: string) {
     return { ok: true };
   });
 }
+
+/** 給 Claude 用的鑰匙：產生（舊的失效）、停用；用這把鑰匙在 Claude 對話裡記的都算「我」的 */
+export async function createClaudeTokenAction() {
+  return run(async (a) => {
+    const me = await getMe();
+    if (!me) throw new BizError("請先在上面「這支手機是誰在用」選你自己");
+    const { createClaudeToken } = await import("@/server/services/claude-api");
+    const { appUrl } = await import("@/server/line");
+    return tx(async (t) => {
+      const op = await t.operator.findUniqueOrThrow({ where: { id: me }, select: { id: true, name: true } });
+      return { token: await createClaudeToken(t, a, op), url: `${appUrl()}/api/claude` };
+    });
+  });
+}
+
+export async function revokeClaudeTokenAction() {
+  return run(async (a) => {
+    const me = await getMe();
+    if (!me) throw new BizError("請先選你自己");
+    const { revokeClaudeToken } = await import("@/server/services/claude-api");
+    await tx((t) => revokeClaudeToken(t, a, me));
+    return { ok: true };
+  });
+}

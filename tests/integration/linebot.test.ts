@@ -1211,7 +1211,7 @@ describe("LINE 記帳機器人：記事本沒寫單價 → 用已轉平均", () 
     expect(r.text).toContain("記好了");
     const v = await tx((t) => ledgerView(t, { categoryId: c, owner: jing }));
     const li = v.rows.find((x) => x.agent === "栗子")!;
-    expect(li.items.map((i) => i.unitCost ?? i.price)).toEqual([540, 545, 545]);
+    expect(li.items.map((i) => i.price)).toEqual([540, 545, 545]);
     expect(li.total).toBe(1650);
     expect(li.paid).toBe(1630);
     expect(li.keep).toBe(20);
