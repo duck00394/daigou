@@ -162,6 +162,7 @@ export type ResolvedLine = {
   extra2: number;
   need2: boolean;
   reserve: number; // 留多少走賣貨便
+  keep: number; // 走賣貨便結帳、不算欠代購的：留的＋賣貨便運費
   paidAuto: boolean; // 沒寫已轉、只寫「留20賣貨便」：已轉＝應付－留的
   total: number; // 應付
   totalGiven: number | null;
@@ -194,6 +195,46 @@ function findGrouped(ps: SeriesProduct[], group: string, char: string): { hit: H
  * 把一行的角色對到商品；「醫生 兔兔 師傅」這種分開打的：
  * 「醫生」單獨對到好幾個 → 當成前綴，接下來的「兔兔」先試「醫生兔兔」
  */
+/** 「師傅兔兔護士醫生」拆成 種類×角色，每個組合都剛好對到一個商品才算 */
+function crossSplit(ps: SeriesProduct[], text: string): SeriesProduct[] | null {
+  const k = normalizeKey(text);
+  if (k.length < 4 || k.length > 14) return null;
+  const segs: string[][] = [];
+  const walk = (i: number, acc: string[]) => {
+    if (segs.length > 200) return;
+    if (i === k.length) {
+      if (acc.length >= 3) segs.push(acc);
+      return;
+    }
+    for (const n of [2, 3]) if (i + n <= k.length) walk(i + n, [...acc, k.slice(i, i + n)]);
+  };
+  walk(0, []);
+  for (const pcs of segs) {
+    if (pcs.length > 6) continue;
+    for (let mask = 1; mask < (1 << pcs.length) - 1; mask++) {
+      const types = pcs.filter((_, i) => mask & (1 << i));
+      const chars = pcs.filter((_, i) => !(mask & (1 << i)));
+      if (types.length > chars.length) continue;
+      const got: SeriesProduct[] = [];
+      let ok = true;
+      for (const ty of types) {
+        for (const ch of chars) {
+          const h = findProduct(ps, ty + ch);
+          const h2 = h.status === "exact" ? h : findProduct(ps, ch + ty);
+          if (h2.status !== "exact" || !h2.product || got.some((g) => g.id === h2.product!.id)) {
+            ok = false;
+            break;
+          }
+          got.push(h2.product);
+        }
+        if (!ok) break;
+      }
+      if (ok && got.length >= 2) return got;
+    }
+  }
+  return null;
+}
+
 function resolveItems(ps: SeriesProduct[], line: LedgerLine) {
   const out: ResolvedItem[] = [];
   let prefix = "";
@@ -226,13 +267,21 @@ function resolveItems(ps: SeriesProduct[], line: LedgerLine) {
     }
     if (!hit) {
       const h = findProduct(ps, it.text);
-      if (h.status === "ambiguous" && it.qty === 1 && it.price == null && !it.mark && h.candidates.length >= 2 && normalizeKey(it.text).length <= 2) {
+      if (h.status === "ambiguous" && it.qty === 1 && it.price == null && !it.mark && h.candidates.length >= 2 && normalizeKey(it.text).length <= 2 && h.candidates.every((c) => normalizeKey(c.name).startsWith(normalizeKey(it.text)))) {
         // 只有前綴（醫生、護士）：記住，套到後面的角色
         prefix = it.text;
         continue;
       }
       hit = h;
       if (h.status !== "exact" && prefix) text = prefix + it.text;
+    }
+    // 「師傅兔兔護士醫生」：種類×角色 每一種（醫生師傅、醫生兔兔、護士師傅、護士兔兔）
+    if ((hit.status !== "exact" || normalizeKey(it.text).length >= 6) && !it.group && !(hit.status === "exact" && normalizeKey(hit.product!.name) === normalizeKey(it.text))) {
+      const cross = crossSplit(ps, it.text);
+      if (cross) {
+        for (const p of cross) out.push({ text: p.name, qty: it.qty, price: it.price ?? p.estCostTwd ?? null, priceFrom: it.price != null ? "line" : p.estCostTwd != null ? "default" : null, mark: it.mark, productId: p.id, productName: p.name, status: "exact", candidates: [] });
+        continue;
+      }
     }
     const p = hit.product;
     out.push({
@@ -272,6 +321,30 @@ function money(line: LedgerLine, items: ResolvedItem[]): Pick<ResolvedLine, "tot
         i.price = each + 1;
         left -= i.qty;
       }
+    }
+  } else if (unknown.length && line.paid.reduce((a, x) => a + x, 0) + line.reserve - items.filter((i) => i.price != null).reduce((a, i) => a + i.price! * i.qty, 0) > 0) {
+    // 沒寫單價（商品也沒有預設價）、有寫已轉：已轉（＋留給賣貨便的）扣掉有價錢的，平均分給沒價錢的（賣貨便運費另外算）
+    const known = items.filter((i) => i.price != null).reduce((a, i) => a + i.price! * i.qty, 0);
+    const rest = line.paid.reduce((a, x) => a + x, 0) + line.reserve - known;
+    const q = unknown.reduce((a, i) => a + i.qty, 0);
+    // 能分成 5 的倍數就用 5 的倍數（1630 → 540、545、545），多的加在後面幾隻
+    const unit = rest % 5 === 0 ? 5 : 1;
+    const each = Math.floor(rest / unit / q) * unit;
+    let left = rest - each * q;
+    for (const i of unknown) {
+      i.price = each;
+      i.priceFrom = "split";
+    }
+    for (const i of [...unknown].reverse()) {
+      if (left >= i.qty * unit) {
+        i.price! += unit;
+        left -= i.qty * unit;
+      }
+    }
+    // 剩一點零頭（例：最後是 2 隻、只剩 5 元）：加在一隻上
+    if (left > 0) {
+      const one = [...unknown].reverse().find((i) => i.qty === 1) ?? unknown[unknown.length - 1];
+      one.price! += Math.round(left / one.qty);
     }
   } else if (unknown.length) warnings.push(`${unknown.map((i) => i.text).join("、")} 沒有單價（可以在角色後面直接寫，例：小甲蟲458）`);
   const goods = items.reduce((a, i) => a + (i.price ?? 0) * i.qty, 0);
@@ -383,7 +456,7 @@ export async function previewLedger(t: Tx, input: { categoryId: string; text: st
     const given = l.paid.reduce((a, x) => a + x, 0);
     // 「留20賣貨便」：全部匯款扣掉 20，剩下的走賣貨便結帳（有寫已轉就照寫的）
     const paidAuto = l.reserve > 0 && !l.paid.length;
-    return { noAgent, raw: l.raw, agent: l.agent, paid: paidAuto ? Math.max(0, m.total - l.reserve) : given, reserve: l.reserve, paidAuto, ship: l.ship, extra2: l.extra2 ?? 0, need2: l.need2, ...m, warnings: [...m.warnings, ...(l.skipped.length ? [`看不懂：${l.skipped.join(" ")}`] : [])] };
+    return { noAgent, raw: l.raw, agent: l.agent, paid: paidAuto ? Math.max(0, m.total - l.reserve) : given, reserve: l.reserve, keep: l.reserve + l.myship, paidAuto, ship: l.ship, extra2: l.extra2 ?? 0, need2: l.need2, ...m, warnings: [...m.warnings, ...(l.skipped.length ? [`看不懂：${l.skipped.join(" ")}`] : [])] };
   });
   // 記住的簡稱換成全名（「星願」→「星願日本代購」）
   for (const l of lines) if (!l.noAgent) l.agent = (await agentExact(t, l.agent)) ?? l.agent;

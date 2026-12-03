@@ -13,6 +13,7 @@ export type LedgerLine = {
   extra2: number | null; // 二補金額
   need2: boolean; // 只寫「需二補」沒寫金額
   total: number | null; // 代購報的總額
+  myship: number; // 「20賣貨便」：賣貨便的運費（取貨時付，不算欠代購）
   reserve: number; // 「留20賣貨便」：全部匯款扣掉這些，剩下的走賣貨便結帳
   skipped: string[]; // 看不懂的字
 };
@@ -68,7 +69,7 @@ function compile(r: LedgerRules): Compiled {
     SHIP2: new RegExp(`^(?:${ship})([\\d,]+)元?$`),
     SKIP: new RegExp(`轉帳|上架商品|${paid}`),
     KEEP: new RegExp(`^(?:留|剩下?|尾款)([\\d,]+)元?(?:走|用)?(?:${ship})?$`),
-    AMT: new RegExp(`^((?:留|剩下?|尾款)[\\d,]+元?(?:走|用)?(?:${ship})?|(?:${paid})[\\d,]+元?|[\\d,]+元?(?:${ship})|(?:${ship})[\\d,]+元?|(需)?二補([\\d,]+元?)?|(總額|總共|共)[\\d,]+元?)$`),
+    AMT: new RegExp(`^((?:留|剩下?|尾款)[\\d,]+元?(?:走|用)?(?:${ship})?|(?:${paid})[\\d,]+元?|[\\d,]+元?(?:${ship})|(?:${ship})[\\d,]+元?|(需)?二補([\\d,]+元?)?|(總額|總共|共)[\\d,]+元?|[\\d,]+元?(?:已付款?|已轉帳?|已匯款?|已付清|付清))$`),
   };
   cache.set(key, c);
   return c;
@@ -90,7 +91,7 @@ export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): Led
     .split(/[\s、,+＋]+/)
     .filter(Boolean);
   if (!tokens.length) return null;
-  const line: LedgerLine = { raw, agent: "", items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, reserve: 0, skipped: [] };
+  const line: LedgerLine = { raw, agent: "", items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, myship: 0, reserve: 0, skipped: [] };
   let first = true;
   for (const tk of tokens) {
     let m: RegExpExecArray | null;
@@ -104,6 +105,12 @@ export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): Led
     }
     if ((m = SHIP1.exec(tk)) || (m = SHIP2.exec(tk))) {
       line.ship += num(m[1]);
+      if (/賣貨便/.test(tk)) line.myship += num(m[1]);
+      continue;
+    }
+    // 「3453已付款」：金額寫在前面
+    if ((m = /^([\d,]+)元?(?:已付款?|已轉帳?|已匯款?|已付清|付清)$/.exec(tk))) {
+      line.paid.push(num(m[1]));
       continue;
     }
     if ((m = /^(?:需)?二補([\d,]+)元?$/.exec(tk))) {
@@ -137,6 +144,11 @@ export function parseLine(raw0: string, rules: LedgerRules = DEFAULT_RULES): Led
       each = Number(m[2]);
     }
     if ((m = /^(.+?)\*(\d+)$/.exec(t))) {
+      t = m[1];
+      qty = Number(m[2]);
+    }
+    // 「師傅兔兔護士醫生各1」：每一種各 N 隻（拆開在對商品時做）
+    if ((m = /^(.+?)各\s*(\d+)\s*(?:隻|個)?$/.exec(t))) {
       t = m[1];
       qty = Number(m[2]);
     }
@@ -184,6 +196,7 @@ export function parseLedger(text: string, opts: { seriesFirst?: boolean; rules?:
       prev.raw += ` ${r}`;
       prev.paid.push(...extra.paid);
       prev.ship += extra.ship;
+      prev.myship += extra.myship;
       if (extra.extra2 != null) prev.extra2 = (prev.extra2 ?? 0) + extra.extra2;
       prev.need2 ||= extra.need2;
       if (extra.total != null) prev.total = extra.total;
@@ -258,6 +271,7 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
     l.need2 ||= x.need2;
     if (x.total != null) l.total = x.total;
     l.reserve += x.reserve;
+    l.myship += x.myship;
   };
   const start = (): LedgerLine | null => {
     if (!headers.length) return null;
@@ -266,7 +280,7 @@ function parseBlocks(rows: string[], rules: LedgerRules, seriesName: string | nu
         if (headers.length >= 2 && seriesName && sameSeries(headers[0], seriesName) && !sameSeries(headers[1], seriesName)) ai = 1;
         if (!lines.length) heads = headers.slice(0, 2);
         const head = parseLine(headers[ai], rules);
-        cur = { raw: headers[ai], agent: head?.agent ?? headers[ai], items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, reserve: 0, skipped: [] };
+        cur = { raw: headers[ai], agent: head?.agent ?? headers[ai], items: [], paid: [], ship: 0, extra2: null, need2: false, total: null, myship: 0, reserve: 0, skipped: [] };
         if (head) addAmounts(cur, head);
         for (const x of pre) addAmounts(cur, parseLine(`_ ${x}`, rules)!);
         if (pre.length) cur.raw += `\n${pre.join("\n")}`;

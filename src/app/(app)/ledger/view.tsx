@@ -69,7 +69,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
       ship: l.ship,
       extra2: l.extra2,
       need2: l.need2,
-      reserve: l.reserve,
+      reserve: l.keep,
       items: l.items.map((it, ii) => {
         const p = pick[`${li}-${ii}`];
         const pid = p && p !== "new" ? p : p === "new" ? null : it.productId;
@@ -142,7 +142,7 @@ export function LedgerClient({ categoryId, owner, data, products }: { categoryId
                   {l.ship > 0 && <span className="text-ai">賣貨便 {l.ship}</span>}
                   {l.extra2 > 0 && <span className="text-warn">二補 {l.extra2}</span>}
                 </div>
-                <MoneyLine total={l.total} paid={l.paid} need2={l.need2} keep={Math.min(l.reserve, Math.max(0, l.total - l.paid))} />
+                <MoneyLine total={l.total} paid={l.paid} need2={l.need2} keep={Math.min(l.keep, Math.max(0, l.total - l.paid))} />
                 {l.warnings.map((w, i) => <p key={i} className="mt-1 text-[12.5px] text-warn">{w}</p>)}
               </div>
             ))}

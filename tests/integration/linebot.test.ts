@@ -1197,3 +1197,28 @@ describe("LINE 記帳機器人：沒看過的代購先問", () => {
     if (btn) expect(first(await tapRaw("U1", btn[1])).text).not.toContain("是新的代購嗎");
   });
 });
+
+describe("LINE 記帳機器人：記事本沒寫單價 → 用已轉平均", () => {
+  it("栗子 醫生 兔兔 師傅 護士 兔兔 已轉1630／20賣貨便 → 540、545、545，賣貨便 20 不算欠；各1 拆開；3453已付款", async () => {
+    await bindAs("U1", jing);
+    const c = await tx(async (t) => {
+      const id = (await saveCategory(t, actor, null, { name: "診所新" })).id;
+      for (const ch of ["師傅", "兔兔", "小甲蟲", "栗子", "獅薩"]) for (const ty of ["醫生", "護士"]) await createProduct(t, actor, { name: `${ty}${ch}`, categoryIds: [id] });
+      for (const a of ["栗子", "小芷"]) await t.supplier.create({ data: { name: a } });
+      return id;
+    });
+    const r = first(await send("U1", "診所新\n栗子 醫生 兔兔 師傅 護士 兔兔 已轉1630\n20賣貨便\n\n小芷 師傅兔兔護士醫生各1 護士栗子 3453已付款"));
+    expect(r.text).toContain("記好了");
+    const v = await tx((t) => ledgerView(t, { categoryId: c, owner: jing }));
+    const li = v.rows.find((x) => x.agent === "栗子")!;
+    expect(li.items.map((i) => i.unitCost ?? i.price)).toEqual([540, 545, 545]);
+    expect(li.total).toBe(1650);
+    expect(li.paid).toBe(1630);
+    expect(li.keep).toBe(20);
+    const zz = v.rows.find((x) => x.agent === "小芷")!;
+    expect(zz.items.length).toBe(5);
+    expect(zz.paid).toBe(3453);
+    expect(zz.total).toBe(3453);
+    expect(v.totals.due).toBe(0);
+  });
+});

@@ -783,7 +783,7 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
     agent: l.agent,
     raw: l.raw,
     paid: l.paid,
-    reserve: l.reserve,
+    reserve: l.keep,
     ship: l.ship,
     extra2: l.extra2,
     need2: l.need2,
@@ -808,7 +808,7 @@ async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: st
 const itemName = (it: ResolvedLine["items"][number], pick: string | undefined) => (pick && pick !== "new" ? (it.candidates.find((c) => c.id === pick)?.name ?? it.text) : (it.productName ?? it.text));
 
 /** 「留20賣貨便」：剩下的剛好是留的 → 不算欠，寫走賣貨便 */
-const keepText = (l: { total: number; paid: number; reserve: number }) => (l.reserve > 0 && l.total - l.paid === l.reserve ? { t: `賣貨便 ${nt(l.reserve)}`, c: MUTE } : null);
+const keepText = (l: { total: number; paid: number; keep: number }) => (l.keep > 0 && l.total - l.paid === l.keep ? { t: `賣貨便 ${nt(l.keep)}`, c: MUTE } : null);
 
 /** 記好了的卡片：一個代購一塊（名稱＋右邊還要轉多少；角色 × 數量、右邊金額）；最下面合計 */
 function ledgerCard(catName: string, lines: (ResolvedLine & { jp?: number })[], picks: Record<string, string>, undoKey: string, url: string) {
@@ -845,7 +845,7 @@ function ledgerCard(catName: string, lines: (ResolvedLine & { jp?: number })[], 
   body.push(sep("lg"));
   body.push(pair("合計應付", `NT$ ${nt(total)}`, { weight: "bold" }, { weight: "bold" }));
   body.push(pair("已轉", `NT$ ${nt(paid)}`, {}, {}));
-  const keepAll = lines.reduce((a, l) => a + (l.reserve > 0 && l.total - l.paid === l.reserve ? l.reserve : 0), 0);
+  const keepAll = lines.reduce((a, l) => a + (l.keep > 0 && l.total - l.paid === l.keep ? l.keep : 0), 0);
   if (keepAll > 0 && total - paid === keepAll) body.push(pair("走賣貨便結帳", `NT$ ${nt(keepAll)}`, { weight: "bold" }, { weight: "bold", color: ROSE, size: "md" }));
   else if (total > paid) body.push(pair("還要轉", `NT$ ${nt(total - paid)}`, { weight: "bold" }, { weight: "bold", color: ROSE, size: "md" }));
   return bubble("記好了", `${catName}｜${lines.length} 個代購`, body, [linkBtn("復原", { type: "postback", data: `undo|${undoKey}`, displayText: "復原" }), linkBtn("打開 APP 看", { type: "uri", uri: url })]);
@@ -866,7 +866,7 @@ function summary(catName: string, lines: ResolvedLine[], picks: Record<string, s
         .join("、"),
     );
     const d = l.total - l.paid;
-    if (l.reserve > 0 && d === l.reserve) out.push(`應付 ${nt(l.total)}　已轉 ${nt(l.paid)}　留 ${nt(d)} 走賣貨便結帳${l.need2 ? "　需二補" : ""}`);
+    if (l.keep > 0 && d === l.keep) out.push(`應付 ${nt(l.total)}　已轉 ${nt(l.paid)}　留 ${nt(d)} 走賣貨便結帳${l.need2 ? "　需二補" : ""}`);
     else out.push(l.total === 0 ? `已轉 ${nt(l.paid)}（還沒有單價，算不出還要轉多少）` : `應付 ${nt(l.total)}　已轉 ${nt(l.paid)}　${d > 0 ? `還要轉 ${nt(d)}` : d < 0 ? `多轉 ${nt(-d)}` : "付清"}${l.need2 ? "　需二補" : ""}`);
     for (const w of l.warnings) out.push(`注意：${w}`);
     total += l.total;
