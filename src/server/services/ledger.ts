@@ -1158,7 +1158,7 @@ export async function agentExact(t: Tx, typed: string): Promise<string | null> {
 /**
  * 打的代購名稱 → 全名。全名或記住的簡稱：直接用；
  * 有像的（名稱裡有這幾個字、或很像）：丟 AgentAsk 讓機器人問「是不是這個」；
- * 都沒有：allowNew＝新的代購，否則說找不到
+ * 都沒有：allowNew＝先問「是新的代購嗎？」（按「是」才建立，放進 newAgents 再跑一次），否則說找不到
  */
 export async function agentOf(t: Tx, typed: string, opts: { owner: string | null; allowNew?: boolean; newAgents?: string[] }) {
   const exact = await agentExact(t, typed);
@@ -1172,6 +1172,7 @@ export async function agentOf(t: Tx, typed: string, opts: { owner: string | null
     return (k.length >= 1 && nk.includes(k)) || (nk.length >= 2 && k.includes(nk)) || (k.length >= 2 && (subseq(k, nk) || similarity(nk, k) >= 0.6));
   });
   if (cand.length) throw new AgentAsk(typed, cand.slice(0, 11), !!opts.allowNew);
-  if (opts.allowNew) return typed;
+  // 沒看過的代購：不直接建立，先問（打錯字就不會多出一個代購）
+  if (opts.allowNew) throw new AgentAsk(typed, [], true);
   throw new BizError(`找不到代購「${typed}」。代購名稱要寫在最前面，例：小芷 已轉3433 留20賣貨便（也可以：診所 小芷 已轉3433）`);
 }

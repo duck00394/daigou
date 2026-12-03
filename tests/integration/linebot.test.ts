@@ -13,8 +13,15 @@ let cat: string;
 let jing: string;
 let chen: string;
 let n = 0;
-const send = (uid: string, text: string) => tx((t) => handleEvent(t, { lineUserId: uid, eventId: `ev${++n}`, text }, "https://x"));
-const tap = (uid: string, data: string) => tx((t) => handleEvent(t, { lineUserId: uid, eventId: `ev${++n}`, postback: data }, "https://x"));
+const sendRaw = (uid: string, text: string) => tx((t) => handleEvent(t, { lineUserId: uid, eventId: `ev${++n}`, text }, "https://x"));
+const tapRaw = (uid: string, data: string) => tx((t) => handleEvent(t, { lineUserId: uid, eventId: `ev${++n}`, postback: data }, "https://x"));
+// 沒看過的代購會先問「是新的代購嗎？」：其他測試不是在測這個，自動按「是」
+const yesNew = async (uid: string, r: Awaited<ReturnType<typeof sendRaw>>) => {
+  for (let i = 0; i < 5 && r?.length === 1 && /是新的代購嗎/.test(r[0].text ?? ""); i++) r = await tapRaw(uid, "afix|new");
+  return r;
+};
+const send = async (uid: string, text: string) => yesNew(uid, await sendRaw(uid, text));
+const tap = async (uid: string, data: string) => yesNew(uid, await tapRaw(uid, data));
 const first = (m: BotMessage[] | null) => m?.[0] ?? { text: "", quick: [] };
 
 beforeEach(async () => {
@@ -1162,5 +1169,31 @@ describe("LINE 記帳機器人：一行好幾個角色", () => {
       expect(a.text).toContain("2,840");
       await send("U1", "取消");
     }
+  });
+});
+
+describe("LINE 記帳機器人：沒看過的代購先問", () => {
+  it("一行、收款通知都先問「是新的代購嗎？」；按打錯了不記、不建代購；按是才建立", async () => {
+    await bindAs("U1", jing);
+    const before = await prisma.supplier.count();
+    const q = first(await sendRaw("U1", "診所系列\n小化 醫生兔兔570"));
+    expect(q.text).toContain("「小化」是新的代購嗎？");
+    expect(first(await tapRaw("U1", "afix|no")).text).toContain("沒有記");
+    expect(await prisma.supplier.count()).toBe(before);
+    expect(first(await sendRaw("U1", "診所系列\n小花 醫生兔兔570")).text).toContain("是新的代購嗎");
+    expect(first(await tapRaw("U1", "afix|new")).text).toContain("記好了");
+    // 第二次就認得
+    expect(first(await sendRaw("U1", "診所系列\n小花 小甲蟲465")).text).toContain("記好了");
+    const n2 = first(await sendRaw("U1", "診所系列\n大樹代購\n醫生兔兔$570\n小甲蟲$465\n已付1035"));
+    expect(n2.text).toContain("「大樹代購」是新的代購嗎？");
+    expect(first(await tapRaw("U1", "afix|new")).text).toContain("收款通知：診所系列｜大樹代購");
+    // 記下來時不會再問一次
+    expect((await tapRaw("U1", "notice|yes"))!.map((m) => m.text).join("\n")).toContain("記好了");
+    // 新代購＋新角色：選完角色也不會再問一次代購
+    expect(first(await sendRaw("U1", "診所系列\n小草 醫生兔兔570 聖誕新角色300")).text).toContain("是新的代購嗎");
+    const r = first(await tapRaw("U1", "afix|new"));
+    expect(r.text).not.toContain("是新的代購嗎");
+    const btn = /"data":"((?:allnew|new|pick)[^"]*)"/.exec(JSON.stringify(r));
+    if (btn) expect(first(await tapRaw("U1", btn[1])).text).not.toContain("是新的代購嗎");
   });
 });

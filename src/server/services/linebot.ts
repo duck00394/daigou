@@ -191,7 +191,7 @@ async function myCats(t: Tx, owner: string): Promise<Cat[]> {
 }
 
 // ── 等使用者選的 ──
-type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; jpShip?: number; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
+type Pending = { text: string; catId: string | null; seriesFirst: boolean; seriesName: string | null; picks: Record<string, string>; allNew?: boolean; seriesHead?: number; fromLast?: boolean; jpShip?: number; newAgents?: string[]; typeOpts?: { type: string; custom: string | null; label: string }[]; eventId: string; at: number };
 
 async function typeOptions(t: Tx) {
   const custom = await listCustomCategoryTypes(t);
@@ -392,6 +392,13 @@ async function handleEvent0(t: Tx, ev: BotEvent, appUrl: string): Promise<BotMes
     if (e instanceof AgentAsk) {
       // 沒打全名：問是不是這個代購；選了就記住，接著把剛剛那句重新處理
       await putJson(t, `linebot:agentfix:${ev.lineUserId}`, { text: text || null, postback: ev.postback ?? null, eventId: ev.eventId, typed: e.typed, options: e.candidates, allowNew: e.allowNew, newAgents: ev.newAgents ?? [], at: Date.now() });
+      if (!e.candidates.length)
+        return [
+          {
+            text: `「${e.typed}」是新的代購嗎？按「是」才會建立。\n打錯字的話按「打錯了」，改好再傳一次。`,
+            quick: [{ label: `是，新的代購 ${cut(e.typed, 10)}`, data: "afix|new" }, { label: "打錯了", data: "afix|no" }],
+          },
+        ];
       return [
         {
           text: `「${e.typed}」是哪個代購？選一次之後就會記住，下次打「${e.typed}」就是它。`,
@@ -445,8 +452,10 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
   }
   if (kind === "notice") {
     type Extra = { catId: string; name: string; canonical: string };
-    const f = await getJson<{ canonical: string; catId: string; jpShip: number; eventId: string; at: number; extras?: Extra[]; hint?: string; cuts?: { name: string; qty: number }[]; agent?: string; payAfter?: string; jpFix?: number }>(t, `linebot:notice:${ev.lineUserId}`);
+    const f = await getJson<{ canonical: string; catId: string; jpShip: number; eventId: string; at: number; extras?: Extra[]; hint?: string; cuts?: { name: string; qty: number }[]; agent?: string; payAfter?: string; jpFix?: number; newAgents?: string[] }>(t, `linebot:notice:${ev.lineUserId}`);
     await del(t, `linebot:notice:${ev.lineUserId}`);
+    // 剛剛按過「是，新的代購」：記的時候不要再問一次
+    if (f?.newAgents?.length) ev = { ...ev, newAgents: [...(ev.newAgents ?? []), ...f.newAgents] };
     if (!f || Date.now() - f.at > PENDING_MIN * 60_000) return [{ text: "剛剛那筆等太久了，請重新貼一次。" }];
     if (a !== "yes") return [{ text: f.hint && a === "skip" ? `好，${f.hint}` : "好，沒有記。" }];
     const out: BotMessage[] = [];
@@ -619,6 +628,12 @@ async function onPostback(t: Tx, ev: BotEvent, owner: string, data: string, appU
 
 /** 採購帳文字：找系列 → 看得懂的直接記；對不到的先問 */
 async function ledger(t: Tx, ev: BotEvent, owner: string, p: Pending, appUrl: string): Promise<BotMessage[]> {
+  // 按過「是，新的代購」的：之後選角色、選系列都不要再問一次
+  const na = [...new Set([...(p.newAgents ?? []), ...(ev.newAgents ?? [])])];
+  if (na.length) {
+    p = { ...p, newAgents: na };
+    ev = { ...ev, newAgents: na };
+  }
   const lines = p.text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   // 一塊一塊的寫法（代購／系列／品項 792/只 角色*1+角色*2）：系列在第二行
   const blk = parseLedger(p.text, { rules: await getLedgerRules(t) });
@@ -2334,7 +2349,7 @@ async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Prom
   const extraSum = extraGroups.reduce((a, g) => a + g.items.reduce((b, i) => b + i.price * i.qty, 0), 0);
   // 沒有新記的商品又寫了已付：記完砍單再記付款
   const payAfter = !adds.length && (paid || keep20) ? `${cat.name} ${agentName} ${paid ? `已轉${paid}` : "其餘已匯款"}${keep20}` : undefined;
-  await putJson(t, `linebot:notice:${ev.lineUserId}`, { canonical, catId: cat.id, jpShip, eventId: ev.eventId, at: Date.now(), extras, hint, cuts: rc.cuts, agent, payAfter, jpFix });
+  await putJson(t, `linebot:notice:${ev.lineUserId}`, { canonical, catId: cat.id, jpShip, eventId: ev.eventId, at: Date.now(), extras, hint, cuts: rc.cuts, agent, payAfter, jpFix, newAgents: ev.newAgents ?? [] });
   const body: Record<string, unknown>[] = [tx_(`買到的（${keep.length} 項）`, { size: "xs", color: MUTE, weight: "bold" })];
   // 對到帳上的商品名稱一起列出來，庫存照這個名字算；對不到的記下來時會讓你選
   for (const [n, i] of keep.entries()) {
