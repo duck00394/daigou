@@ -1141,3 +1141,26 @@ describe("LINE 記帳機器人：記住的說法，數字不同也照記", () =>
     expect(await prisma.supplierPayment.count()).toBe(2);
   });
 });
+
+describe("LINE 記帳機器人：一行好幾個角色", () => {
+  it("護士吊飾娃（兔兔、師傅）$1140 這種：拆成一個一個，價錢平分；「＋師傅 $570/只」每個 570", async () => {
+    await bindAs("U1", jing);
+    await tx(async (t) => {
+      const c = (await saveCategory(t, actor, null, { name: "診所" })).id;
+      for (const ch of ["師傅", "兔兔", "小甲蟲", "栗子"]) for (const ty of ["醫生吊娃", "護士吊娃"]) await createProduct(t, actor, { name: `醫生&護士${ch} ${ty}`, categoryIds: [c] });
+      await t.supplier.create({ data: { name: "RCHM" } });
+    });
+    for (const msg of [
+      "診所\nRCHM\n護士吊飾娃（兔兔、師傅）$1140\n護士吊飾娃（小甲蟲）$520\n醫生吊飾娃（兔兔、師傅）$1180\n已付 $2840",
+      "診所\nRCHM\n護士吊飾娃兔兔＋師傅 $570/只\n護士吊飾娃（小甲蟲）$520\n醫生吊飾娃兔兔＋師傅 $590/只\n已付 $2840",
+      "診所\nRCHM\n護士兔兔*1+護士師傅*1 $570/只\n護士小甲蟲$520\n醫生吊兔兔*1 醫生師傅*1 $590/只\n已付 $2840",
+    ]) {
+      const a = first(await send("U1", msg));
+      expect(a.text).toContain("收款通知：診所｜RCHM");
+      const js = JSON.stringify(a);
+      for (const n of ["醫生&護士兔兔 護士吊娃", "醫生&護士師傅 護士吊娃", "醫生&護士小甲蟲 護士吊娃", "醫生&護士兔兔 醫生吊娃", "醫生&護士師傅 醫生吊娃"]) expect(js).toContain(n);
+      expect(a.text).toContain("2,840");
+      await send("U1", "取消");
+    }
+  });
+});

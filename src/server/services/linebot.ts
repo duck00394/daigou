@@ -2095,7 +2095,7 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
     "6. 整個系列到貨或付清：「系列 已全部到貨」「系列 付款完成」",
     "7. 賣出：「賣 系列角色 *數量 $價錢 koca」（平台是 koca 或 賣貨便）；上架：「系列\\n角色*數量 koca上架」",
     "8. 查詢：「系列 庫存」「系列 總結」「系列 賺多少」「還欠多少」「已付款未到貨」「待出貨」「未確認」「在路上」",
-    "規則：系列、代購名稱盡量用下面清單裡的正確寫法；使用者沒說系列或代購時，用「上一次」的；數字照使用者說的，不要自己算或亂填；不可以留下「金額」「數量」「角色」「系列」「代購」這種沒填的字；缺必要的數字就用不需要數字的寫法（例如「已付清」），真的不行 command 給 null；看不出是要記帳或查詢，command 就給 null。",
+    "規則：系列、代購名稱盡量用下面清單裡的正確寫法，但使用者寫的代購名稱跟清單裡的都不像（例如 RCHM 跟 YY Select），就照使用者寫的、不要換成別的代購；使用者沒說系列或代購時，用「上一次」的；數字照使用者說的，不要自己算或亂填；不可以留下「金額」「數量」「角色」「系列」「代購」這種沒填的字；缺必要的數字就用不需要數字的寫法（例如「已付清」），真的不行 command 給 null；看不出是要記帳或查詢，command 就給 null。",
     `系列清單：${ctx.series.join("、") || "（沒有）"}`,
     `代購清單：${ctx.agents.join("、") || "（沒有）"}`,
     `上一次的系列：${ctx.lastSeries ?? "（沒有）"}；上一次的代購：${ctx.lastAgent ?? "（沒有）"}`,
@@ -2133,8 +2133,53 @@ export async function askAi(key: string, text: string, ctx: { series: string[]; 
 
 // ── 代購的收款通知整段貼上：「✅ 線上購得 ・護士吊飾娃-兔兔 x1（受注版）$515 …❌ 未購得…」 ──
 // 可以在最前面或最後面加一句：「除了貼紙不要記」「貼紙不要記」「只記吊飾娃」；也可以加一行系列或代購名稱
+/**
+ * 一行寫好幾個角色，拆成一行一個：
+ * 「護士吊飾娃（兔兔、師傅）$1140」→ 兩個 570（沒寫「/只」就是合計，平分）
+ * 「護士吊飾娃兔兔＋師傅 $570/只」「醫生吊兔兔*1 醫生師傅*1 $590/只」→ 每個 570／590
+ * 後面的角色沒寫種類（「＋師傅」）就沿用第一個的種類
+ */
+export function splitGroupLine(l: string): string[] {
+  const PER = /\s*[/／]\s*(?:只|隻|個|件|款)\s*$/;
+  const m = /^(.*?)\s*[$＄]\s*([\d,]+)\s*元?(\s*[/／]\s*(?:只|隻|個|件|款))?\s*$/.exec(l.replace(/^[・•●]\s*/, ""));
+  if (!m) return [l];
+  const left = m[1].trim();
+  const price = Number(m[2].replace(/,/g, ""));
+  const per = !!m[3];
+  type P = { name: string; qty: number };
+  let parts: P[] = [];
+  const qOf = (x: string): P => {
+    const q = /^(.*?)\s*[*＊xX×✕]\s*(\d+)\s*$/.exec(x.trim());
+    return q ? { name: q[1].trim(), qty: Number(q[2]) } : { name: x.trim(), qty: 1 };
+  };
+  const g = /^(.*?)\s*[（(]([^）)]+)[）)]\s*$/.exec(left);
+  if (g && !/[、,，+＋/／]/.test(g[2]) && !/受注|版|限定|預購|預約|現貨|再販/.test(g[2]) && g[1].trim().length >= 2) {
+    // 「種類（角色）」一個角色：合成一個名稱（不然括號會被當成備註拿掉）
+    const x = qOf(g[2]);
+    return [`${g[1].trim()}${x.name}*${x.qty}$${price}`];
+  }
+  if (g && /[、,，+＋/／]/.test(g[2])) {
+    // 「種類（角色、角色）」
+    parts = g[2].split(/[、,，+＋/／]/).map((x) => qOf(x)).filter((x) => x.name).map((x) => ({ ...x, name: `${g[1].trim()}${x.name}` }));
+  } else if (/[+＋]/.test(left) || /\S\s*[*＊]\s*\d+\s+\S/.test(left)) {
+    // 「種類角色＋角色」「角色*1 角色*1」
+    const raw = left.split(/\s*[+＋]\s*|\s+(?=[^\s*＊]+\s*[*＊]\s*\d)/).map(qOf).filter((x) => x.name);
+    const first = raw[0]?.name ?? "";
+    parts = raw.map((x, i) => {
+      // 後面的只寫角色（比第一個短很多）：第一個的種類 + 這個角色
+      if (i === 0 || x.name.length > 4 || first.length <= x.name.length + 1) return x;
+      return { ...x, name: `${first.slice(0, first.length - x.name.length)}${x.name}` };
+    });
+  }
+  if (parts.length < 2) return [l];
+  const n = parts.reduce((a, x) => a + x.qty, 0);
+  if (!per && price % n !== 0) return [l];
+  const each = per ? price : price / n;
+  return parts.map((x) => `${x.name}*${x.qty}$${each}`);
+}
+
 async function tryNotice(t: Tx, ev: BotEvent, owner: string, text: string): Promise<BotMessage[] | null> {
-  const lines = text.split(/\r?\n/).map((x) => x.trim());
+  const lines = text.split(/\r?\n/).map((x) => x.trim()).flatMap((l) => (/[$＄]/.test(l) && !/^[・•●]/.test(l) ? splitGroupLine(l) : [l]));
   // 官網格式「・名稱 x1（受注版）$515」；或代購自己打的明細「醫生兔兔受注$570」（沒有數量就是 1 個，要有「匯款／總金額／明細」這種字才算）
   const BUL = /^[・•●]\s*(.+?)\s*[xX×✕]\s*(\d+)\s*(?:[（(][^）)]*[）)])?\s*[$＄]\s*([\d,]+)/;
   // 自己打的「已付1585 留20賣貨便」「其他沒買到」也算（不然整段會被當成一行一個代購，拆錯）
